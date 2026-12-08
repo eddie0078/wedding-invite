@@ -2,6 +2,9 @@
   "name": "wedding-invite-monorepo",
   "version": "1.0.0",
   "private": true,
+  "engines": {
+    "node": "22.x"
+  },
   "scripts": {
     "dev": "pnpm --parallel --filter @wedding/server --filter @wedding/client dev",
     "build": "pnpm --filter @wedding/shared build && pnpm --filter @wedding/client build && pnpm --filter @wedding/server build",
