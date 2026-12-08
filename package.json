@@ -10,6 +10,7 @@
     "test": "pnpm --filter @wedding/server test"
   },
   "devDependencies": {
+    "@vercel/node": "^36.0.0",
     "node-gyp": "^13.1.0"
   }
 }

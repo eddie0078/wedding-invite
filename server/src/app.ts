@@ -3,9 +3,8 @@ import path from 'node:path';
 import express, { type Express, type NextFunction, type Request, type Response } from 'express';
 import cors from 'cors';
 import multer from 'multer';
-import type Database from 'better-sqlite3';
 import { DEFAULT_CLIENT_DIST_DIR, resolveDataPaths, resolvePublicBaseUrl } from './config.js';
-import { getPublicInvitationBySlug, initDatabase, seedDemoInvitation } from './db.js';
+import { getPublicInvitationBySlug, seedDemoInvitation } from './db.js';
 import { createRateLimiter, parsePositiveIntEnv } from './middleware/rateLimit.js';
 import { createInvitationsRouter } from './routes/invitations.js';
 import {
@@ -15,6 +14,12 @@ import {
 } from './routes/media.js';
 import { createRsvpsRouter } from './routes/rsvps.js';
 import { renderInviteHtml } from './services/ogRenderer.js';
+import {
+  createDbAdapter,
+  createMediaAdapter,
+  type DbAdapter,
+  type MediaAdapter,
+} from './storage/index.js';
 
 export interface CreateAppOptions {
   dbPath?: string;
@@ -23,11 +28,14 @@ export interface CreateAppOptions {
   seedDemo?: boolean;
   publicBaseUrl?: string;
   rateLimitEnabled?: boolean;
+  postgresUrl?: string;
+  forceLocalMedia?: boolean;
 }
 
 export interface AppInstance {
   app: Express;
-  db: Database.Database;
+  db: DbAdapter;
+  media: MediaAdapter;
   uploadsDir: string;
   ready: Promise<void>;
 }
@@ -38,10 +46,26 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     uploadsDir: options.uploadsDir,
   });
 
-  fs.mkdirSync(uploadsDir, { recursive: true });
-  const db = initDatabase(dbPath);
-  const ready =
-    options.seedDemo === false ? Promise.resolve() : seedDemoInvitation(db, uploadsDir);
+  const db = createDbAdapter({
+    dbPath,
+    explicitDbPath: options.dbPath !== undefined,
+    postgresUrl: options.postgresUrl,
+  });
+
+  const media = createMediaAdapter(uploadsDir, {
+    forceLocal: options.forceLocalMedia ?? options.uploadsDir !== undefined,
+  });
+
+  if (media.kind === 'local') {
+    fs.mkdirSync(uploadsDir, { recursive: true });
+  }
+
+  const ready = (async () => {
+    await db.init();
+    if (options.seedDemo !== false) {
+      await seedDemoInvitation(db, media);
+    }
+  })();
 
   const app = express();
   app.set('trust proxy', 1);
@@ -84,19 +108,31 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     enabled: options.rateLimitEnabled,
   });
 
-  app.get('/api/health', (_req, res) => {
+  app.get('/api/health', async (_req, res) => {
     const uptimeSec = Math.floor(process.uptime());
     try {
-      db.prepare('SELECT 1').get();
-      res.status(200).json({ status: 'ok', db: 'ok', uptimeSec });
+      await db.ping();
+      res.status(200).json({
+        status: 'ok',
+        db: 'ok',
+        storage: db.kind,
+        media: media.kind,
+        uptimeSec,
+      });
     } catch {
-      res.status(503).json({ status: 'error', db: 'error', uptimeSec });
+      res.status(503).json({
+        status: 'error',
+        db: 'error',
+        storage: db.kind,
+        media: media.kind,
+        uptimeSec,
+      });
     }
   });
 
   app.use('/api/audio', createAudioPresetsRouter());
-  app.use('/api/invitations', createInvitationsRouter(db, uploadsDir, { createLimiter }));
-  app.use('/api/invitations', createMediaUploadRouter(db, uploadsDir, { uploadLimiter }));
+  app.use('/api/invitations', createInvitationsRouter(db, media, { createLimiter }));
+  app.use('/api/invitations', createMediaUploadRouter(db, media, { uploadLimiter }));
   app.use('/api/invitations', createRsvpsRouter(db, { rsvpLimiter }));
   app.use('/media', createMediaStaticRouter(uploadsDir));
 
@@ -105,9 +141,9 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   const indexHtmlPath = path.join(clientDistDir, 'index.html');
 
   if (fs.existsSync(indexHtmlPath)) {
-    app.get('/invite/:slug', (req, res) => {
+    app.get('/invite/:slug', async (req, res) => {
       const slug = String(req.params.slug ?? '').trim().toLowerCase();
-      const invitation = getPublicInvitationBySlug(db, slug);
+      const invitation = await getPublicInvitationBySlug(db, slug);
       const rawHtml = fs.readFileSync(indexHtmlPath, 'utf8');
       const origin = resolvePublicBaseUrl(req, options.publicBaseUrl);
       const rendered = renderInviteHtml(rawHtml, invitation, origin);
@@ -161,5 +197,5 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     res.status(500).json({ error: 'Internal server error' });
   });
 
-  return { app, db, uploadsDir, ready };
+  return { app, db, media, uploadsDir, ready };
 }

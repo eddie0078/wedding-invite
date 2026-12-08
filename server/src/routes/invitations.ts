@@ -1,5 +1,4 @@
 import { Router, type RequestHandler } from 'express';
-import type Database from 'better-sqlite3';
 import { nanoid } from 'nanoid';
 import {
   createInvitationSchema,
@@ -17,11 +16,11 @@ import {
   getPublicInvitationBySlug,
   getSlidesForInvitation,
   type InvitationRow,
-  type SlideRow,
 } from '../db.js';
 import { generateEditToken, hashEditToken, requireEditAuth } from '../middleware/auth.js';
-import { deleteMediaFile } from '../services/imageProcessor.js';
 import { generateIcs } from '../services/icsGenerator.js';
+import type { DbAdapter, UpdateInvitationRowInput } from '../storage/dbAdapter.js';
+import type { MediaAdapter } from '../storage/mediaAdapter.js';
 
 const RESERVED_SLUGS = new Set(['check-slug', 'new', 'create', 'admin', 'api', 'media']);
 const noopMiddleware: RequestHandler = (_req, _res, next) => next();
@@ -39,15 +38,19 @@ function slugifyNames(partner1: string, partner2: string): string {
   return base.length >= 3 ? base : `wedding-${nanoid(6).toLowerCase()}`;
 }
 
-function generateUniqueSlug(db: Database.Database, partner1: string, partner2: string): string {
+async function generateUniqueSlug(
+  db: DbAdapter,
+  partner1: string,
+  partner2: string,
+): Promise<string> {
   const base = slugifyNames(partner1, partner2);
-  if (!RESERVED_SLUGS.has(base) && !getInvitationRowBySlug(db, base)) {
+  if (!RESERVED_SLUGS.has(base) && !(await getInvitationRowBySlug(db, base))) {
     return base;
   }
   for (let i = 0; i < 10; i++) {
     const suffix = nanoid(4).toLowerCase().replace(/[^a-z0-9]/g, 'x');
     const candidate = `${base.slice(0, 58)}-${suffix}`;
-    if (!RESERVED_SLUGS.has(candidate) && !getInvitationRowBySlug(db, candidate)) {
+    if (!RESERVED_SLUGS.has(candidate) && !(await getInvitationRowBySlug(db, candidate))) {
       return candidate;
     }
   }
@@ -62,8 +65,8 @@ function deriveMonogram(partner1: string, partner2: string): string {
 }
 
 export function createInvitationsRouter(
-  db: Database.Database,
-  uploadsDir: string,
+  db: DbAdapter,
+  media: MediaAdapter,
   options?: { createLimiter?: RequestHandler },
 ): Router {
   const router = Router();
@@ -71,7 +74,7 @@ export function createInvitationsRouter(
   const createLimiter = options?.createLimiter ?? noopMiddleware;
 
   // Must be defined before /:slug
-  router.get('/check-slug', (req, res) => {
+  router.get('/check-slug', async (req, res) => {
     const rawSlug = typeof req.query.slug === 'string' ? req.query.slug : '';
     const parsed = slugSchema.safeParse(rawSlug);
     if (!parsed.success) {
@@ -84,7 +87,8 @@ export function createInvitationsRouter(
     }
 
     const normalized = parsed.data;
-    const isTaken = RESERVED_SLUGS.has(normalized) || Boolean(getInvitationRowBySlug(db, normalized));
+    const isTaken =
+      RESERVED_SLUGS.has(normalized) || Boolean(await getInvitationRowBySlug(db, normalized));
     const response: SlugAvailabilityResponse = {
       slug: normalized,
       available: !isTaken,
@@ -93,7 +97,7 @@ export function createInvitationsRouter(
   });
 
   // Create a new wedding invitation
-  router.post('/', createLimiter, (req, res) => {
+  router.post('/', createLimiter, async (req, res) => {
     const parsed = createInvitationSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({
@@ -107,13 +111,13 @@ export function createInvitationsRouter(
     let slug: string;
 
     if (input.slug) {
-      if (RESERVED_SLUGS.has(input.slug) || getInvitationRowBySlug(db, input.slug)) {
+      if (RESERVED_SLUGS.has(input.slug) || (await getInvitationRowBySlug(db, input.slug))) {
         res.status(409).json({ error: 'That custom URL slug is already taken' });
         return;
       }
       slug = input.slug;
     } else {
-      slug = generateUniqueSlug(db, input.partner1Name, input.partner2Name);
+      slug = await generateUniqueSlug(db, input.partner1Name, input.partner2Name);
     }
 
     const id = nanoid(12);
@@ -123,56 +127,43 @@ export function createInvitationsRouter(
     const now = new Date().toISOString();
     const monogram = input.monogram ?? deriveMonogram(input.partner1Name, input.partner2Name);
 
-    db.prepare(`
-      INSERT INTO invitations (
-        id, slug, edit_token_hash, status,
-        partner1_name, partner2_name, monogram, host_line, tagline,
-        wedding_date, wedding_time, timezone,
-        venue_name, venue_address, venue_map_url,
-        schedule_json, dress_code, rsvp_deadline, story_note,
-        theme_id, slide_duration_ms, transition_style, film_grain, light_leak,
-        audio_mode, audio_preset_id, audio_file_path, audio_original_name,
-        audio_start_sec, audio_volume, og_cover_slide_id,
-        created_at, updated_at
-      ) VALUES (
-        ?, ?, ?, 'draft',
-        ?, ?, ?, ?, ?,
-        ?, ?, ?,
-        ?, ?, ?,
-        ?, ?, ?, ?,
-        ?, 5500, ?, ?, ?,
-        'preset', 'piano-reverie', NULL, NULL,
-        0, 0.75, NULL,
-        ?, ?
-      )
-    `).run(
+    await db.createInvitation({
       id,
       slug,
       editTokenHash,
-      input.partner1Name,
-      input.partner2Name,
+      status: 'draft',
+      partner1Name: input.partner1Name,
+      partner2Name: input.partner2Name,
       monogram,
-      input.hostLine ?? 'Together with their families',
-      input.tagline ?? 'Invite you to celebrate their wedding',
-      input.weddingDate ?? '',
-      input.weddingTime ?? '',
-      input.timezone ?? 'America/Los_Angeles',
-      input.venueName ?? '',
-      input.venueAddress ?? '',
-      input.venueMapUrl ?? '',
-      JSON.stringify(input.schedule ?? []),
-      input.dressCode ?? '',
-      input.rsvpDeadline ?? '',
-      input.storyNote ?? '',
-      theme.id,
-      theme.defaultTransition,
-      theme.defaultFilmGrain ? 1 : 0,
-      theme.defaultLightLeak ? 1 : 0,
-      now,
-      now,
-    );
+      hostLine: input.hostLine ?? 'Together with their families',
+      tagline: input.tagline ?? 'Invite you to celebrate their wedding',
+      weddingDate: input.weddingDate ?? '',
+      weddingTime: input.weddingTime ?? '',
+      timezone: input.timezone ?? 'America/Los_Angeles',
+      venueName: input.venueName ?? '',
+      venueAddress: input.venueAddress ?? '',
+      venueMapUrl: input.venueMapUrl ?? '',
+      scheduleJson: JSON.stringify(input.schedule ?? []),
+      dressCode: input.dressCode ?? '',
+      rsvpDeadline: input.rsvpDeadline ?? '',
+      storyNote: input.storyNote ?? '',
+      themeId: theme.id,
+      slideDurationMs: 5500,
+      transitionStyle: theme.defaultTransition,
+      filmGrain: theme.defaultFilmGrain ? 1 : 0,
+      lightLeak: theme.defaultLightLeak ? 1 : 0,
+      audioMode: 'preset',
+      audioPresetId: 'piano-reverie',
+      audioFilePath: null,
+      audioOriginalName: null,
+      audioStartSec: 0,
+      audioVolume: 0.75,
+      ogCoverSlideId: null,
+      createdAt: now,
+      updatedAt: now,
+    });
 
-    const invitation = getManageInvitationById(db, id)!;
+    const invitation = (await getManageInvitationById(db, id))!;
     const response: CreateInvitationResponse = {
       id,
       slug,
@@ -186,9 +177,9 @@ export function createInvitationsRouter(
   });
 
   // Public guest invitation payload (no edit_token_hash, no RSVP PII)
-  router.get('/:slug', (req, res) => {
+  router.get('/:slug', async (req, res) => {
     const slug = String(req.params.slug ?? '').trim().toLowerCase();
-    const invitation = getPublicInvitationBySlug(db, slug);
+    const invitation = await getPublicInvitationBySlug(db, slug);
     if (!invitation) {
       res.status(404).json({ error: 'Invitation not found' });
       return;
@@ -197,9 +188,9 @@ export function createInvitationsRouter(
   });
 
   // Full creator management state + RSVPs (auth)
-  router.get('/:slug/manage', auth, (_req, res) => {
+  router.get('/:slug/manage', auth, async (_req, res) => {
     const row = res.locals.invitationRow as InvitationRow;
-    const manage = getManageInvitationById(db, row.id);
+    const manage = await getManageInvitationById(db, row.id);
     if (!manage) {
       res.status(404).json({ error: 'Invitation not found' });
       return;
@@ -208,7 +199,7 @@ export function createInvitationsRouter(
   });
 
   // Update invitation details, theme, audio settings, custom slug, publish state (auth)
-  router.patch('/:slug', auth, (req, res) => {
+  router.patch('/:slug', auth, async (req, res) => {
     const row = res.locals.invitationRow as InvitationRow;
     const parsed = updateInvitationSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -226,7 +217,7 @@ export function createInvitationsRouter(
         res.status(409).json({ error: 'That custom URL slug is reserved' });
         return;
       }
-      const existing = getInvitationRowBySlug(db, input.slug);
+      const existing = await getInvitationRowBySlug(db, input.slug);
       if (existing && existing.id !== row.id) {
         res.status(409).json({ error: 'That custom URL slug is already taken' });
         return;
@@ -234,62 +225,53 @@ export function createInvitationsRouter(
     }
 
     if (input.ogCoverSlideId) {
-      const slideExists = db
-        .prepare('SELECT id FROM slides WHERE id = ? AND invitation_id = ?')
-        .get(input.ogCoverSlideId, row.id);
+      const slideExists = await db.getSlideById(input.ogCoverSlideId, row.id);
       if (!slideExists) {
         res.status(400).json({ error: 'Specified cover slide does not belong to this invitation' });
         return;
       }
     }
 
-    const updates: string[] = [];
-    const values: unknown[] = [];
-
-    const setField = (col: string, val: unknown) => {
-      updates.push(`${col} = ?`);
-      values.push(val);
+    const fields: UpdateInvitationRowInput = {
+      updated_at: new Date().toISOString(),
     };
 
-    if (input.slug !== undefined) setField('slug', input.slug);
-    if (input.status !== undefined) setField('status', input.status);
-    if (input.partner1Name !== undefined) setField('partner1_name', input.partner1Name);
-    if (input.partner2Name !== undefined) setField('partner2_name', input.partner2Name);
-    if (input.monogram !== undefined) setField('monogram', input.monogram);
-    if (input.hostLine !== undefined) setField('host_line', input.hostLine);
-    if (input.tagline !== undefined) setField('tagline', input.tagline);
-    if (input.weddingDate !== undefined) setField('wedding_date', input.weddingDate);
-    if (input.weddingTime !== undefined) setField('wedding_time', input.weddingTime);
-    if (input.timezone !== undefined) setField('timezone', input.timezone);
-    if (input.venueName !== undefined) setField('venue_name', input.venueName);
-    if (input.venueAddress !== undefined) setField('venue_address', input.venueAddress);
-    if (input.venueMapUrl !== undefined) setField('venue_map_url', input.venueMapUrl);
-    if (input.schedule !== undefined) setField('schedule_json', JSON.stringify(input.schedule));
-    if (input.dressCode !== undefined) setField('dress_code', input.dressCode);
-    if (input.rsvpDeadline !== undefined) setField('rsvp_deadline', input.rsvpDeadline);
-    if (input.storyNote !== undefined) setField('story_note', input.storyNote);
-    if (input.themeId !== undefined) setField('theme_id', input.themeId);
-    if (input.slideDurationMs !== undefined) setField('slide_duration_ms', input.slideDurationMs);
-    if (input.transitionStyle !== undefined) setField('transition_style', input.transitionStyle);
-    if (input.filmGrain !== undefined) setField('film_grain', input.filmGrain ? 1 : 0);
-    if (input.lightLeak !== undefined) setField('light_leak', input.lightLeak ? 1 : 0);
-    if (input.audioMode !== undefined) setField('audio_mode', input.audioMode);
-    if (input.audioPresetId !== undefined) setField('audio_preset_id', input.audioPresetId);
-    if (input.audioStartSec !== undefined) setField('audio_start_sec', input.audioStartSec);
-    if (input.audioVolume !== undefined) setField('audio_volume', input.audioVolume);
-    if (input.ogCoverSlideId !== undefined) setField('og_cover_slide_id', input.ogCoverSlideId);
+    if (input.slug !== undefined) fields.slug = input.slug;
+    if (input.status !== undefined) fields.status = input.status;
+    if (input.partner1Name !== undefined) fields.partner1_name = input.partner1Name;
+    if (input.partner2Name !== undefined) fields.partner2_name = input.partner2Name;
+    if (input.monogram !== undefined) fields.monogram = input.monogram;
+    if (input.hostLine !== undefined) fields.host_line = input.hostLine;
+    if (input.tagline !== undefined) fields.tagline = input.tagline;
+    if (input.weddingDate !== undefined) fields.wedding_date = input.weddingDate;
+    if (input.weddingTime !== undefined) fields.wedding_time = input.weddingTime;
+    if (input.timezone !== undefined) fields.timezone = input.timezone;
+    if (input.venueName !== undefined) fields.venue_name = input.venueName;
+    if (input.venueAddress !== undefined) fields.venue_address = input.venueAddress;
+    if (input.venueMapUrl !== undefined) fields.venue_map_url = input.venueMapUrl;
+    if (input.schedule !== undefined) fields.schedule_json = JSON.stringify(input.schedule);
+    if (input.dressCode !== undefined) fields.dress_code = input.dressCode;
+    if (input.rsvpDeadline !== undefined) fields.rsvp_deadline = input.rsvpDeadline;
+    if (input.storyNote !== undefined) fields.story_note = input.storyNote;
+    if (input.themeId !== undefined) fields.theme_id = input.themeId;
+    if (input.slideDurationMs !== undefined) fields.slide_duration_ms = input.slideDurationMs;
+    if (input.transitionStyle !== undefined) fields.transition_style = input.transitionStyle;
+    if (input.filmGrain !== undefined) fields.film_grain = input.filmGrain ? 1 : 0;
+    if (input.lightLeak !== undefined) fields.light_leak = input.lightLeak ? 1 : 0;
+    if (input.audioMode !== undefined) fields.audio_mode = input.audioMode;
+    if (input.audioPresetId !== undefined) fields.audio_preset_id = input.audioPresetId;
+    if (input.audioStartSec !== undefined) fields.audio_start_sec = input.audioStartSec;
+    if (input.audioVolume !== undefined) fields.audio_volume = input.audioVolume;
+    if (input.ogCoverSlideId !== undefined) fields.og_cover_slide_id = input.ogCoverSlideId;
 
-    setField('updated_at', new Date().toISOString());
-    values.push(row.id);
+    await db.updateInvitation(row.id, fields);
 
-    db.prepare(`UPDATE invitations SET ${updates.join(', ')} WHERE id = ?`).run(...values);
-
-    const updated = getManageInvitationById(db, row.id)!;
+    const updated = (await getManageInvitationById(db, row.id))!;
     res.json(updated);
   });
 
   // Atomically reorder slides and update captions/focal points/motion presets (auth)
-  router.patch('/:slug/slides/reorder', auth, (req, res) => {
+  router.patch('/:slug/slides/reorder', auth, async (req, res) => {
     const row = res.locals.invitationRow as InvitationRow;
     const parsed = reorderSlidesSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -301,9 +283,7 @@ export function createInvitationsRouter(
     }
 
     const items = parsed.data.slides;
-    const existingRows = db
-      .prepare('SELECT id FROM slides WHERE invitation_id = ?')
-      .all(row.id) as Array<{ id: string }>;
+    const existingRows = await db.getSlidesByInvitationId(row.id);
     const existingIds = new Set(existingRows.map((s) => s.id));
 
     for (const item of items) {
@@ -314,48 +294,9 @@ export function createInvitationsRouter(
     }
 
     const now = new Date().toISOString();
-    const runReorder = db.transaction(() => {
-      for (const item of items) {
-        const sets: string[] = ['sort_order = ?'];
-        const vals: unknown[] = [item.sortOrder];
+    await db.reorderSlides(row.id, items, now);
 
-        if (item.focalX !== undefined) {
-          sets.push('focal_x = ?');
-          vals.push(item.focalX);
-        }
-        if (item.focalY !== undefined) {
-          sets.push('focal_y = ?');
-          vals.push(item.focalY);
-        }
-        if (item.caption !== undefined) {
-          sets.push('caption = ?');
-          vals.push(item.caption);
-        }
-        if (item.dateLabel !== undefined) {
-          sets.push('date_label = ?');
-          vals.push(item.dateLabel);
-        }
-        if (item.motionPreset !== undefined) {
-          sets.push('motion_preset = ?');
-          vals.push(item.motionPreset);
-        }
-        if (item.durationMs !== undefined) {
-          sets.push('duration_ms = ?');
-          vals.push(item.durationMs);
-        }
-
-        vals.push(item.id, row.id);
-        db.prepare(`UPDATE slides SET ${sets.join(', ')} WHERE id = ? AND invitation_id = ?`).run(
-          ...vals,
-        );
-      }
-
-      db.prepare('UPDATE invitations SET updated_at = ? WHERE id = ?').run(now, row.id);
-    });
-
-    runReorder();
-
-    const slides = getSlidesForInvitation(db, row.id);
+    const slides = await getSlidesForInvitation(db, row.id);
     const response: UploadSlidesResponse = { slides };
     res.json(response);
   });
@@ -365,52 +306,32 @@ export function createInvitationsRouter(
     const row = res.locals.invitationRow as InvitationRow;
     const slideId = String(req.params.slideId ?? '');
 
-    const slideRow = db
-      .prepare('SELECT * FROM slides WHERE id = ? AND invitation_id = ?')
-      .get(slideId, row.id) as SlideRow | undefined;
+    const now = new Date().toISOString();
+    const deletedRow = await db.deleteSlideAndReindex(
+      row.id,
+      slideId,
+      row.og_cover_slide_id,
+      now,
+    );
 
-    if (!slideRow) {
+    if (!deletedRow) {
       res.status(404).json({ error: 'Slide not found' });
       return;
     }
 
-    const now = new Date().toISOString();
-    const deleteTx = db.transaction(() => {
-      db.prepare('DELETE FROM slides WHERE id = ? AND invitation_id = ?').run(slideId, row.id);
-
-      const remaining = db
-        .prepare('SELECT id FROM slides WHERE invitation_id = ? ORDER BY sort_order ASC, id ASC')
-        .all(row.id) as Array<{ id: string }>;
-
-      const updateOrder = db.prepare('UPDATE slides SET sort_order = ? WHERE id = ?');
-      remaining.forEach((s, idx) => {
-        updateOrder.run(idx, s.id);
-      });
-
-      const nextOgCover =
-        row.og_cover_slide_id === slideId ? (remaining[0]?.id ?? null) : row.og_cover_slide_id;
-      db.prepare('UPDATE invitations SET og_cover_slide_id = ?, updated_at = ? WHERE id = ?').run(
-        nextOgCover,
-        now,
-        row.id,
-      );
-    });
-
-    deleteTx();
-
     await Promise.all([
-      deleteMediaFile(slideRow.image_full_path, uploadsDir),
-      deleteMediaFile(slideRow.image_thumb_path, uploadsDir),
+      media.deleteUrl(deletedRow.image_full_path),
+      media.deleteUrl(deletedRow.image_thumb_path),
     ]);
 
-    const slides = getSlidesForInvitation(db, row.id);
+    const slides = await getSlidesForInvitation(db, row.id);
     res.json({ deleted: true, slides });
   });
 
   // Downloadable RFC 5545 .ics calendar invite
-  router.get('/:slug/calendar.ics', (req, res) => {
+  router.get('/:slug/calendar.ics', async (req, res) => {
     const slug = String(req.params.slug ?? '').trim().toLowerCase();
-    const invitation = getPublicInvitationBySlug(db, slug);
+    const invitation = await getPublicInvitationBySlug(db, slug);
     if (!invitation) {
       res.status(404).json({ error: 'Invitation not found' });
       return;

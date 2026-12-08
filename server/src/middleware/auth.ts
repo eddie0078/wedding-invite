@@ -1,8 +1,8 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import { nanoid } from 'nanoid';
-import type Database from 'better-sqlite3';
 import { getInvitationRowBySlug, type InvitationRow } from '../db.js';
+import type { DbAdapter } from '../storage/dbAdapter.js';
 
 export function generateEditToken(): string {
   return nanoid(24);
@@ -40,27 +40,31 @@ export function extractEditToken(req: Request): string | null {
   return null;
 }
 
-export function requireEditAuth(db: Database.Database): RequestHandler {
-  return (req: Request, res: Response, next: NextFunction): void => {
-    const slug = String(req.params.slug ?? '').trim().toLowerCase();
-    if (!slug) {
-      res.status(400).json({ error: 'Invitation slug is required' });
-      return;
-    }
+export function requireEditAuth(db: DbAdapter): RequestHandler {
+  return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      const slug = String(req.params.slug ?? '').trim().toLowerCase();
+      if (!slug) {
+        res.status(400).json({ error: 'Invitation slug is required' });
+        return;
+      }
 
-    const row = getInvitationRowBySlug(db, slug);
-    if (!row) {
-      res.status(404).json({ error: 'Invitation not found' });
-      return;
-    }
+      const row = await getInvitationRowBySlug(db, slug);
+      if (!row) {
+        res.status(404).json({ error: 'Invitation not found' });
+        return;
+      }
 
-    const token = extractEditToken(req);
-    if (!token || !verifyEditToken(token, row.edit_token_hash)) {
-      res.status(401).json({ error: 'Invalid or missing edit token' });
-      return;
-    }
+      const token = extractEditToken(req);
+      if (!token || !verifyEditToken(token, row.edit_token_hash)) {
+        res.status(401).json({ error: 'Invalid or missing edit token' });
+        return;
+      }
 
-    res.locals.invitationRow = row as InvitationRow;
-    next();
+      res.locals.invitationRow = row as InvitationRow;
+      next();
+    } catch (err) {
+      next(err);
+    }
   };
 }

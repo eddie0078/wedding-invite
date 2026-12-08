@@ -1,8 +1,6 @@
 import fs from 'node:fs';
-import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { Router, type RequestHandler } from 'express';
-import type Database from 'better-sqlite3';
 import multer from 'multer';
 import { nanoid } from 'nanoid';
 import {
@@ -14,7 +12,9 @@ import {
 } from '@wedding/shared';
 import { getSlidesForInvitation, type InvitationRow } from '../db.js';
 import { requireEditAuth } from '../middleware/auth.js';
-import { deleteMediaFile, processImageBuffer } from '../services/imageProcessor.js';
+import { processImageBuffer } from '../services/imageProcessor.js';
+import type { DbAdapter, InsertSlideRowInput } from '../storage/dbAdapter.js';
+import type { MediaAdapter } from '../storage/mediaAdapter.js';
 
 const MAX_SLIDES_PER_INVITE = 20;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 10MB
@@ -50,6 +50,13 @@ const ALLOWED_AUDIO_EXTS = new Set(['.mp3', '.m4a', '.wav', '.ogg']);
 
 const IMAGE_EXTENSIONS = new Set(['.webp', '.jpg', '.jpeg', '.png', '.avif', '.gif']);
 const AUDIO_EXTENSIONS = new Set(['.mp3', '.m4a', '.wav', '.ogg']);
+
+const AUDIO_CONTENT_TYPES: Record<string, string> = {
+  '.mp3': 'audio/mpeg',
+  '.m4a': 'audio/mp4',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+};
 
 const photoUpload = multer({
   storage: multer.memoryStorage(),
@@ -96,8 +103,8 @@ export function createAudioPresetsRouter(): Router {
 const noopMiddleware: RequestHandler = (_req, _res, next) => next();
 
 export function createMediaUploadRouter(
-  db: Database.Database,
-  uploadsDir: string,
+  db: DbAdapter,
+  media: MediaAdapter,
   options?: { uploadLimiter?: RequestHandler },
 ): Router {
   const router = Router();
@@ -105,88 +112,62 @@ export function createMediaUploadRouter(
   const uploadLimiter = options?.uploadLimiter ?? noopMiddleware;
 
   // Batch upload pre-wedding photos (multipart field: "photos")
-  router.post('/:slug/slides', uploadLimiter, auth, photoUpload.array('photos', MAX_SLIDES_PER_INVITE), async (req, res) => {
-    const row = res.locals.invitationRow as InvitationRow;
-    const files = (req.files as Express.Multer.File[] | undefined) ?? [];
+  router.post(
+    '/:slug/slides',
+    uploadLimiter,
+    auth,
+    photoUpload.array('photos', MAX_SLIDES_PER_INVITE),
+    async (req, res) => {
+      const row = res.locals.invitationRow as InvitationRow;
+      const files = (req.files as Express.Multer.File[] | undefined) ?? [];
 
-    if (files.length === 0) {
-      res.status(400).json({ error: 'No photos uploaded (expected multipart field "photos")' });
-      return;
-    }
-
-    const existingCountRow = db
-      .prepare('SELECT COUNT(*) as cnt FROM slides WHERE invitation_id = ?')
-      .get(row.id) as { cnt: number };
-
-    if (existingCountRow.cnt + files.length > MAX_SLIDES_PER_INVITE) {
-      res.status(400).json({
-        error: `Maximum ${MAX_SLIDES_PER_INVITE} slides allowed per invitation (currently ${existingCountRow.cnt})`,
-      });
-      return;
-    }
-
-    const maxOrderRow = db
-      .prepare('SELECT COALESCE(MAX(sort_order), -1) as maxOrder FROM slides WHERE invitation_id = ?')
-      .get(row.id) as { maxOrder: number };
-    let nextOrder = maxOrderRow.maxOrder + 1;
-
-    const processedItems: Array<{
-      id: string;
-      sortOrder: number;
-      imageFullPath: string;
-      imageThumbPath: string;
-      width: number;
-      height: number;
-    }> = [];
-
-    for (const file of files) {
-      const processed = await processImageBuffer(file.buffer, row.id, uploadsDir);
-      processedItems.push({
-        id: nanoid(12),
-        sortOrder: nextOrder++,
-        imageFullPath: processed.imageFullPath,
-        imageThumbPath: processed.imageThumbPath,
-        width: processed.width,
-        height: processed.height,
-      });
-    }
-
-    const now = new Date().toISOString();
-    const insertTx = db.transaction(() => {
-      const stmt = db.prepare(`
-        INSERT INTO slides (
-          id, invitation_id, sort_order,
-          image_full_path, image_thumb_path, width, height,
-          focal_x, focal_y, caption, date_label, motion_preset, duration_ms
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0.5, 0.5, '', '', 'auto', NULL)
-      `);
-
-      for (const item of processedItems) {
-        stmt.run(
-          item.id,
-          row.id,
-          item.sortOrder,
-          item.imageFullPath,
-          item.imageThumbPath,
-          item.width,
-          item.height,
-        );
+      if (files.length === 0) {
+        res.status(400).json({ error: 'No photos uploaded (expected multipart field "photos")' });
+        return;
       }
 
+      const existingCount = await db.countSlides(row.id);
+
+      if (existingCount + files.length > MAX_SLIDES_PER_INVITE) {
+        res.status(400).json({
+          error: `Maximum ${MAX_SLIDES_PER_INVITE} slides allowed per invitation (currently ${existingCount})`,
+        });
+        return;
+      }
+
+      const maxOrder = await db.getMaxSlideSortOrder(row.id);
+      let nextOrder = maxOrder + 1;
+
+      const processedItems: InsertSlideRowInput[] = [];
+
+      for (const file of files) {
+        const processed = await processImageBuffer(file.buffer, row.id, media);
+        processedItems.push({
+          id: nanoid(12),
+          invitationId: row.id,
+          sortOrder: nextOrder++,
+          imageFullPath: processed.imageFullUrl,
+          imageThumbPath: processed.imageThumbUrl,
+          width: processed.width,
+          height: processed.height,
+          focalX: 0.5,
+          focalY: 0.5,
+          caption: '',
+          dateLabel: '',
+          motionPreset: 'auto',
+          durationMs: null,
+        });
+      }
+
+      const now = new Date().toISOString();
       const ogCover = row.og_cover_slide_id ?? processedItems[0]?.id ?? null;
-      db.prepare('UPDATE invitations SET og_cover_slide_id = ?, updated_at = ? WHERE id = ?').run(
-        ogCover,
-        now,
-        row.id,
-      );
-    });
+      await db.insertSlidesAndSetOgCover(row.id, processedItems, ogCover, now);
 
-    insertTx();
-
-    const slides = getSlidesForInvitation(db, row.id);
-    const response: UploadSlidesResponse = { slides };
-    res.status(201).json(response);
-  });
+      const slides = await getSlidesForInvitation(db, row.id);
+      const response: UploadSlidesResponse = { slides };
+      res.status(201).json(response);
+    },
+  );
 
   // Upload custom soundtrack file (multipart field: "audio")
   router.post('/:slug/audio', uploadLimiter, auth, audioUpload.single('audio'), async (req, res) => {
@@ -207,33 +188,28 @@ export function createMediaUploadRouter(
       else ext = '.mp3';
     }
 
-    const inviteDir = path.join(uploadsDir, row.id);
-    await fsp.mkdir(inviteDir, { recursive: true });
-
     const filename = `audio-${nanoid(10)}${ext}`;
-    const relPath = `${row.id}/${filename}`;
-    const absPath = path.join(inviteDir, filename);
+    const key = `${row.id}/${filename}`;
+    const contentType = AUDIO_CONTENT_TYPES[ext] ?? file.mimetype ?? 'audio/mpeg';
 
-    await fsp.writeFile(absPath, file.buffer);
+    const audioUrl = await media.saveBuffer(key, file.buffer, contentType);
 
     // Clean up previous custom audio file if one existed
     if (row.audio_file_path) {
-      await deleteMediaFile(row.audio_file_path, uploadsDir);
+      await media.deleteUrl(row.audio_file_path);
     }
 
     const now = new Date().toISOString();
-    db.prepare(`
-      UPDATE invitations
-      SET audio_mode = 'custom',
-          audio_file_path = ?,
-          audio_original_name = ?,
-          updated_at = ?
-      WHERE id = ?
-    `).run(relPath, file.originalname, now, row.id);
+    await db.updateInvitation(row.id, {
+      audio_mode: 'custom',
+      audio_file_path: audioUrl,
+      audio_original_name: file.originalname,
+      updated_at: now,
+    });
 
     const response: UploadAudioResponse = {
       audioMode: 'custom',
-      audioUrl: `/media/${relPath}`,
+      audioUrl,
       audioOriginalName: file.originalname,
       audioStartSec: row.audio_start_sec,
     };
@@ -245,20 +221,18 @@ export function createMediaUploadRouter(
     const row = res.locals.invitationRow as InvitationRow;
 
     if (row.audio_file_path) {
-      await deleteMediaFile(row.audio_file_path, uploadsDir);
+      await media.deleteUrl(row.audio_file_path);
     }
 
     const nextMode: AudioMode = row.audio_preset_id ? 'preset' : 'none';
     const now = new Date().toISOString();
 
-    db.prepare(`
-      UPDATE invitations
-      SET audio_mode = ?,
-          audio_file_path = NULL,
-          audio_original_name = NULL,
-          updated_at = ?
-      WHERE id = ?
-    `).run(nextMode, now, row.id);
+    await db.updateInvitation(row.id, {
+      audio_mode: nextMode,
+      audio_file_path: null,
+      audio_original_name: null,
+      updated_at: now,
+    });
 
     res.json({ deleted: true, audioMode: nextMode });
   });

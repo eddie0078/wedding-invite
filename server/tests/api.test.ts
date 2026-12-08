@@ -76,7 +76,7 @@ describe('Wedding Invitation Backend API', () => {
     await new Promise<void>((resolve, reject) => {
       server.close((err) => (err ? reject(err) : resolve()));
     });
-    instance.db.close();
+    await instance.db.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
@@ -107,11 +107,9 @@ describe('Wedding Invitation Backend API', () => {
     expect(imgRes.headers.get('content-type')).toContain('image/webp');
     expect(imgRes.headers.get('cache-control')).toContain('immutable');
 
-    // Verify 3 seeded RSVPs exist in SQLite
-    const rsvpCount = instance.db
-      .prepare('SELECT COUNT(*) as cnt FROM rsvps WHERE invitation_id = ?')
-      .get(data.id) as { cnt: number };
-    expect(rsvpCount.cnt).toBe(3);
+    // Verify 3 seeded RSVPs exist in DB
+    const rsvpCount = await instance.db.countRsvps(data.id);
+    expect(rsvpCount).toBe(3);
   });
 
   it('returns 200 with DB health status and security headers on GET /api/health', async () => {
@@ -486,7 +484,7 @@ describe('Wedding Invitation Backend API', () => {
           rlServer!.close((err) => (err ? reject(err) : resolve()));
         });
       }
-      rlInstance.db.close();
+      await rlInstance.db.close();
       fs.rmSync(rlDir, { recursive: true, force: true });
     }
   });

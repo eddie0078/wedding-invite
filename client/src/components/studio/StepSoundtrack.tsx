@@ -17,7 +17,7 @@ import type {
   ManageInvitation,
   UpdateInvitationInput,
 } from '@wedding/shared';
-import { api } from '../../lib/api';
+import { ApiError, api } from '../../lib/api';
 
 interface StepSoundtrackProps {
   invitation: ManageInvitation;
@@ -172,7 +172,17 @@ export default function StepSoundtrack({
         audioStartSec: res.audioStartSec,
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to upload soundtrack.');
+      const isPayloadTooLarge =
+        (err instanceof ApiError && err.status === 413) ||
+        (err instanceof Error && /413|payload too large|entity too large/i.test(err.message));
+
+      if (isPayloadTooLarge) {
+        setError(
+          'This audio file is too large for Vercel Hobby’s 4.5 MB upload limit. Please try an MP3 under 4 MB, or choose one of the 4 built-in romantic tracks.',
+        );
+      } else {
+        setError(err instanceof Error ? err.message : 'Failed to upload soundtrack.');
+      }
     } finally {
       setUploading(false);
       if (fileInputRef.current) fileInputRef.current.value = '';
@@ -399,7 +409,8 @@ export default function StepSoundtrack({
                 {uploading ? 'Uploading Soundtrack...' : 'Upload Your Song'}
               </h3>
               <p className="mt-1 text-xs text-[#6E625B]">
-                MP3, M4A, WAV, or OGG • Max 12MB • Auto fade-in when guests open your seal
+                MP3, M4A, WAV, or OGG • Under 4 MB recommended on Vercel Hobby (max 12 MB
+                self-hosted) • Auto fade-in when guests open your seal
               </p>
               <button
                 type="button"

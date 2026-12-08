@@ -51,6 +51,122 @@ function authHeaders(editToken: string, extra?: Record<string, string>): Headers
   };
 }
 
+const MAX_RAW_IMAGE_BYTES = 1.2 * 1024 * 1024;
+const MAX_TRIGGER_DIMENSION = 2200;
+const MAX_TARGET_DIMENSION = 2048;
+const MAX_SAFE_VERCEL_BYTES = 3.5 * 1024 * 1024;
+
+function canvasToBlob(canvas: HTMLCanvasElement, mimeType: string, quality: number): Promise<Blob | null> {
+  return new Promise((resolve) => {
+    canvas.toBlob((blob) => resolve(blob), mimeType, quality);
+  });
+}
+
+function loadImageElement(file: File): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(objectUrl);
+      resolve(img);
+    };
+    img.onerror = (err) => {
+      URL.revokeObjectURL(objectUrl);
+      reject(err);
+    };
+    img.src = objectUrl;
+  });
+}
+
+function replaceFileExtension(name: string, ext: string): string {
+  const base = name.replace(/\.[^.]+$/, '') || 'photo';
+  return `${base}.${ext}`;
+}
+
+/**
+ * Compresses large or high-resolution photos on the client via <canvas> so
+ * uploads stay well within Vercel Serverless Functions' 4.5 MB body limit.
+ */
+export async function compressImageForUpload(file: File): Promise<File> {
+  if (
+    typeof document === 'undefined' ||
+    !file.type.startsWith('image/') ||
+    file.type === 'image/svg+xml'
+  ) {
+    return file;
+  }
+
+  let bitmap: ImageBitmap | null = null;
+  try {
+    let source: CanvasImageSource;
+    let width: number;
+    let height: number;
+
+    if (typeof createImageBitmap === 'function') {
+      bitmap = await createImageBitmap(file);
+      source = bitmap;
+      width = bitmap.width;
+      height = bitmap.height;
+    } else {
+      const img = await loadImageElement(file);
+      source = img;
+      width = img.naturalWidth || img.width;
+      height = img.naturalHeight || img.height;
+    }
+
+    if (
+      width <= 0 ||
+      height <= 0 ||
+      (file.size <= MAX_RAW_IMAGE_BYTES &&
+        width <= MAX_TRIGGER_DIMENSION &&
+        height <= MAX_TRIGGER_DIMENSION)
+    ) {
+      return file;
+    }
+
+    const scale = Math.min(1, MAX_TARGET_DIMENSION / Math.max(width, height));
+    const targetWidth = Math.max(1, Math.round(width * scale));
+    const targetHeight = Math.max(1, Math.round(height * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = targetWidth;
+    canvas.height = targetHeight;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      return file;
+    }
+
+    ctx.drawImage(source, 0, 0, targetWidth, targetHeight);
+
+    let blob = await canvasToBlob(canvas, 'image/webp', 0.85);
+    if (!blob || blob.type !== 'image/webp') {
+      blob = await canvasToBlob(canvas, 'image/jpeg', 0.85);
+    }
+
+    if (blob && blob.size > MAX_SAFE_VERCEL_BYTES) {
+      const retryType = blob.type === 'image/webp' ? 'image/webp' : 'image/jpeg';
+      const smaller = await canvasToBlob(canvas, retryType, 0.72);
+      if (smaller && smaller.size < blob.size) {
+        blob = smaller;
+      }
+    }
+
+    if (!blob) {
+      return file;
+    }
+
+    const ext = blob.type === 'image/webp' ? 'webp' : 'jpg';
+    return new File([blob], replaceFileExtension(file.name, ext), {
+      type: blob.type,
+      lastModified: file.lastModified,
+    });
+  } catch {
+    return file;
+  } finally {
+    bitmap?.close();
+  }
+}
+
 export const api = {
   /** Create a new wedding invitation draft. Returns slug + secret editToken. */
   createInvitation(input: CreateInvitationInput): Promise<CreateInvitationResponse> {
@@ -93,21 +209,35 @@ export const api = {
     });
   },
 
-  /** Batch upload pre-wedding photos (multipart FormData field "photos"). */
-  uploadSlides(
+  /**
+   * Compress and upload pre-wedding photos sequentially (one-by-one) so multi-photo
+   * drops never exceed Vercel Serverless Functions' 4.5 MB request body limit.
+   */
+  async uploadSlides(
     slug: string,
     editToken: string,
     files: File[],
   ): Promise<UploadSlidesResponse> {
-    const formData = new FormData();
-    for (const file of files) {
-      formData.append('photos', file);
+    if (files.length === 0) {
+      return { slides: [] };
     }
-    return request<UploadSlidesResponse>(`/api/invitations/${encodeURIComponent(slug)}/slides`, {
-      method: 'POST',
-      headers: authHeaders(editToken),
-      body: formData,
-    });
+
+    let latestResponse: UploadSlidesResponse = { slides: [] };
+    for (const file of files) {
+      const prepared = await compressImageForUpload(file);
+      const formData = new FormData();
+      formData.append('photos', prepared);
+      latestResponse = await request<UploadSlidesResponse>(
+        `/api/invitations/${encodeURIComponent(slug)}/slides`,
+        {
+          method: 'POST',
+          headers: authHeaders(editToken),
+          body: formData,
+        },
+      );
+    }
+
+    return latestResponse;
   },
 
   /** Atomically reorder slides and update captions, date labels, focal points, and motion presets. */

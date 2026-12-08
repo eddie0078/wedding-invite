@@ -1,21 +1,21 @@
 import { Router, type RequestHandler } from 'express';
-import type Database from 'better-sqlite3';
 import { nanoid } from 'nanoid';
 import { submitRsvpSchema, type SubmitRsvpResponse } from '@wedding/shared';
-import { getInvitationRowBySlug, mapRsvpRow, type RsvpRow } from '../db.js';
+import { getInvitationRowBySlug, mapRsvpRow } from '../db.js';
+import type { DbAdapter } from '../storage/dbAdapter.js';
 
 const noopMiddleware: RequestHandler = (_req, _res, next) => next();
 
 export function createRsvpsRouter(
-  db: Database.Database,
+  db: DbAdapter,
   options?: { rsvpLimiter?: RequestHandler },
 ): Router {
   const router = Router();
   const rsvpLimiter = options?.rsvpLimiter ?? noopMiddleware;
 
-  router.post('/:slug/rsvps', rsvpLimiter, (req, res) => {
+  router.post('/:slug/rsvps', rsvpLimiter, async (req, res) => {
     const slug = String(req.params.slug ?? '').trim().toLowerCase();
-    const invitation = getInvitationRowBySlug(db, slug);
+    const invitation = await getInvitationRowBySlug(db, slug);
     if (!invitation) {
       res.status(404).json({ error: 'Invitation not found' });
       return;
@@ -34,23 +34,18 @@ export function createRsvpsRouter(
     const id = nanoid(12);
     const now = new Date().toISOString();
 
-    db.prepare(`
-      INSERT INTO rsvps (
-        id, invitation_id, guest_name, email, attending, party_size, dietary_notes, message, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
+    const inserted = await db.createRsvp({
       id,
-      invitation.id,
-      input.guestName,
-      input.email ?? '',
-      input.attending,
-      input.partySize,
-      input.dietaryNotes ?? '',
-      input.message ?? '',
-      now,
-    );
+      invitationId: invitation.id,
+      guestName: input.guestName,
+      email: input.email ?? '',
+      attending: input.attending,
+      partySize: input.partySize,
+      dietaryNotes: input.dietaryNotes ?? '',
+      message: input.message ?? '',
+      createdAt: now,
+    });
 
-    const inserted = db.prepare('SELECT * FROM rsvps WHERE id = ?').get(id) as RsvpRow;
     const response: SubmitRsvpResponse = {
       rsvp: mapRsvpRow(inserted),
     };

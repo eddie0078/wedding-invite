@@ -4,18 +4,16 @@ import { createApp } from './app.js';
 const PORT = Number(process.env.PORT ?? 3001);
 const instance = createApp();
 
-export const { app, db, ready } = instance;
+export const { app, db, media, ready } = instance;
 
 let server: Server | null = null;
 let shuttingDown = false;
 
-function closeDatabase(): void {
+async function closeDatabase(): Promise<void> {
   try {
-    if (db.open) {
-      db.close();
-    }
+    await db.close();
   } catch (err) {
-    console.error('Error closing SQLite database:', err);
+    console.error('Error closing database:', err);
   }
 }
 
@@ -27,8 +25,7 @@ function gracefulShutdown(signal: NodeJS.Signals): void {
 
   const forceExitTimer = setTimeout(() => {
     console.error('Graceful shutdown timed out; forcing exit.');
-    closeDatabase();
-    process.exit(1);
+    void closeDatabase().finally(() => process.exit(1));
   }, 10_000);
   forceExitTimer.unref();
 
@@ -38,13 +35,11 @@ function gracefulShutdown(signal: NodeJS.Signals): void {
       if (err) {
         console.error('Error closing HTTP server:', err);
       }
-      closeDatabase();
-      process.exit(err ? 1 : 0);
+      void closeDatabase().finally(() => process.exit(err ? 1 : 0));
     });
   } else {
     clearTimeout(forceExitTimer);
-    closeDatabase();
-    process.exit(0);
+    void closeDatabase().finally(() => process.exit(0));
   }
 }
 
@@ -56,12 +51,13 @@ if (process.env.NODE_ENV !== 'test') {
     .then(() => {
       if (shuttingDown) return;
       server = app.listen(PORT, () => {
-        console.log(`Wedding Invite server listening on http://localhost:${PORT}`);
+        console.log(
+          `Wedding Invite server listening on http://localhost:${PORT} (db=${db.kind}, media=${media.kind})`,
+        );
       });
     })
     .catch((err) => {
       console.error('Failed to initialize Wedding Invite server:', err);
-      closeDatabase();
-      process.exit(1);
+      void closeDatabase().finally(() => process.exit(1));
     });
 }
