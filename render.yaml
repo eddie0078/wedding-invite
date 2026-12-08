@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: wedding-invite
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    autoDeploy: true
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "3001"
+      - key: WEDDING_DB_PATH
+        value: /app/data/wedding.db
+      - key: WEDDING_UPLOADS_DIR
+        value: /app/data/uploads
+      - key: PUBLIC_BASE_URL
+        sync: false
+    disk:
+      name: wedding-data
+      mountPath: /app/data
+      sizeGB: 5

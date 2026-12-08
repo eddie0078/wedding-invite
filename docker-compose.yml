@@ -1,0 +1,24 @@
+services:
+  wedding-invite:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: wedding-invite:latest
+    container_name: wedding-invite
+    restart: unless-stopped
+    ports:
+      - "3001:3001"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      NODE_ENV: production
+      PORT: "3001"
+      WEDDING_DB_PATH: /app/data/wedding.db
+      WEDDING_UPLOADS_DIR: /app/data/uploads
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:3001}
+    volumes:
+      - wedding_data:/app/data
+
+volumes:
+  wedding_data:

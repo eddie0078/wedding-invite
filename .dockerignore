@@ -1,0 +1,16 @@
+node_modules
+**/node_modules
+data
+dist
+**/dist
+.git
+.gitignore
+*.log
+.env
+.env.*
+!.env.example
+.DS_Store
+README.md
+docker-compose.yml
+render.yaml
+Dockerfile

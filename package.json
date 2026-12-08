@@ -1,0 +1,15 @@
+{
+  "name": "wedding-invite-monorepo",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "pnpm --parallel --filter @wedding/server --filter @wedding/client dev",
+    "build": "pnpm --filter @wedding/shared build && pnpm --filter @wedding/client build && pnpm --filter @wedding/server build",
+    "typecheck": "pnpm --filter @wedding/shared build && pnpm -r typecheck",
+    "start": "pnpm --filter @wedding/server start",
+    "test": "pnpm --filter @wedding/server test"
+  },
+  "devDependencies": {
+    "node-gyp": "^13.1.0"
+  }
+}
