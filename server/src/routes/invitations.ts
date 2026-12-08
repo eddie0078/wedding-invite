@@ -25,6 +25,18 @@ import type { MediaAdapter } from '../storage/mediaAdapter.js';
 const RESERVED_SLUGS = new Set(['check-slug', 'new', 'create', 'admin', 'api', 'media']);
 const noopMiddleware: RequestHandler = (_req, _res, next) => next();
 
+function isUniqueConstraintError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const record = err as { code?: unknown; message?: unknown };
+  if (record.code === '23505' || record.code === 'SQLITE_CONSTRAINT_UNIQUE') {
+    return true;
+  }
+  if (typeof record.message === 'string' && record.message.includes('UNIQUE constraint')) {
+    return true;
+  }
+  return false;
+}
+
 function slugifyNames(partner1: string, partner2: string): string {
   const base = `${partner1}-${partner2}`
     .toLowerCase()
@@ -127,41 +139,49 @@ export function createInvitationsRouter(
     const now = new Date().toISOString();
     const monogram = input.monogram ?? deriveMonogram(input.partner1Name, input.partner2Name);
 
-    await db.createInvitation({
-      id,
-      slug,
-      editTokenHash,
-      status: 'draft',
-      partner1Name: input.partner1Name,
-      partner2Name: input.partner2Name,
-      monogram,
-      hostLine: input.hostLine ?? 'Together with their families',
-      tagline: input.tagline ?? 'Invite you to celebrate their wedding',
-      weddingDate: input.weddingDate ?? '',
-      weddingTime: input.weddingTime ?? '',
-      timezone: input.timezone ?? 'America/Los_Angeles',
-      venueName: input.venueName ?? '',
-      venueAddress: input.venueAddress ?? '',
-      venueMapUrl: input.venueMapUrl ?? '',
-      scheduleJson: JSON.stringify(input.schedule ?? []),
-      dressCode: input.dressCode ?? '',
-      rsvpDeadline: input.rsvpDeadline ?? '',
-      storyNote: input.storyNote ?? '',
-      themeId: theme.id,
-      slideDurationMs: 5500,
-      transitionStyle: theme.defaultTransition,
-      filmGrain: theme.defaultFilmGrain ? 1 : 0,
-      lightLeak: theme.defaultLightLeak ? 1 : 0,
-      audioMode: 'preset',
-      audioPresetId: 'piano-reverie',
-      audioFilePath: null,
-      audioOriginalName: null,
-      audioStartSec: 0,
-      audioVolume: 0.75,
-      ogCoverSlideId: null,
-      createdAt: now,
-      updatedAt: now,
-    });
+    try {
+      await db.createInvitation({
+        id,
+        slug,
+        editTokenHash,
+        status: 'draft',
+        partner1Name: input.partner1Name,
+        partner2Name: input.partner2Name,
+        monogram,
+        hostLine: input.hostLine ?? 'Together with their families',
+        tagline: input.tagline ?? 'Invite you to celebrate their wedding',
+        weddingDate: input.weddingDate ?? '',
+        weddingTime: input.weddingTime ?? '',
+        timezone: input.timezone ?? 'America/Los_Angeles',
+        venueName: input.venueName ?? '',
+        venueAddress: input.venueAddress ?? '',
+        venueMapUrl: input.venueMapUrl ?? '',
+        scheduleJson: JSON.stringify(input.schedule ?? []),
+        dressCode: input.dressCode ?? '',
+        rsvpDeadline: input.rsvpDeadline ?? '',
+        storyNote: input.storyNote ?? '',
+        themeId: theme.id,
+        slideDurationMs: 5500,
+        transitionStyle: theme.defaultTransition,
+        filmGrain: theme.defaultFilmGrain ? 1 : 0,
+        lightLeak: theme.defaultLightLeak ? 1 : 0,
+        audioMode: 'preset',
+        audioPresetId: 'piano-reverie',
+        audioFilePath: null,
+        audioOriginalName: null,
+        audioStartSec: 0,
+        audioVolume: 0.75,
+        ogCoverSlideId: null,
+        createdAt: now,
+        updatedAt: now,
+      });
+    } catch (err) {
+      if (isUniqueConstraintError(err)) {
+        res.status(409).json({ error: 'This invitation URL is already taken' });
+        return;
+      }
+      throw err;
+    }
 
     const invitation = (await getManageInvitationById(db, id))!;
     const response: CreateInvitationResponse = {
@@ -264,7 +284,15 @@ export function createInvitationsRouter(
     if (input.audioVolume !== undefined) fields.audio_volume = input.audioVolume;
     if (input.ogCoverSlideId !== undefined) fields.og_cover_slide_id = input.ogCoverSlideId;
 
-    await db.updateInvitation(row.id, fields);
+    try {
+      await db.updateInvitation(row.id, fields);
+    } catch (err) {
+      if (isUniqueConstraintError(err)) {
+        res.status(409).json({ error: 'This invitation URL is already taken' });
+        return;
+      }
+      throw err;
+    }
 
     const updated = (await getManageInvitationById(db, row.id))!;
     res.json(updated);

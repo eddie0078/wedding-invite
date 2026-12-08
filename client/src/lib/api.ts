@@ -25,6 +25,28 @@ export class ApiError extends Error {
   }
 }
 
+export class PartialSlideUploadError extends Error {
+  slides: UploadSlidesResponse['slides'];
+  uploadedCount: number;
+  failedCount: number;
+  failedFiles: string[];
+
+  constructor(
+    message: string,
+    slides: UploadSlidesResponse['slides'],
+    uploadedCount: number,
+    failedCount: number,
+    failedFiles: string[],
+  ) {
+    super(message);
+    this.name = 'PartialSlideUploadError';
+    this.slides = slides;
+    this.uploadedCount = uploadedCount;
+    this.failedCount = failedCount;
+    this.failedFiles = failedFiles;
+  }
+}
+
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const res = await fetch(path, init);
   const contentType = res.headers.get('content-type') ?? '';
@@ -88,11 +110,9 @@ function replaceFileExtension(name: string, ext: string): string {
  * uploads stay well within Vercel Serverless Functions' 4.5 MB body limit.
  */
 export async function compressImageForUpload(file: File): Promise<File> {
-  if (
-    typeof document === 'undefined' ||
-    !file.type.startsWith('image/') ||
-    file.type === 'image/svg+xml'
-  ) {
+  const isImageByExt = /\.(jpe?g|png|webp|heic|heif|gif|avif)$/i.test(file.name);
+  const isImage = file.type.startsWith('image/') || (!file.type && isImageByExt);
+  if (typeof document === 'undefined' || !isImage || file.type === 'image/svg+xml') {
     return file;
   }
 
@@ -222,22 +242,49 @@ export const api = {
       return { slides: [] };
     }
 
-    let latestResponse: UploadSlidesResponse = { slides: [] };
+    let latestResponse: UploadSlidesResponse | null = null;
+    let uploadedCount = 0;
+    const failedFiles: string[] = [];
+    let lastError: unknown = null;
+
     for (const file of files) {
-      const prepared = await compressImageForUpload(file);
-      const formData = new FormData();
-      formData.append('photos', prepared);
-      latestResponse = await request<UploadSlidesResponse>(
-        `/api/invitations/${encodeURIComponent(slug)}/slides`,
-        {
-          method: 'POST',
-          headers: authHeaders(editToken),
-          body: formData,
-        },
-      );
+      try {
+        const prepared = await compressImageForUpload(file);
+        const formData = new FormData();
+        formData.append('photos', prepared);
+        latestResponse = await request<UploadSlidesResponse>(
+          `/api/invitations/${encodeURIComponent(slug)}/slides`,
+          {
+            method: 'POST',
+            headers: authHeaders(editToken),
+            body: formData,
+          },
+        );
+        uploadedCount += 1;
+      } catch (err) {
+        lastError = err;
+        failedFiles.push(file.name);
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403 || err.status === 404)) {
+          break;
+        }
+      }
     }
 
-    return latestResponse;
+    if (failedFiles.length > 0) {
+      const reason = lastError instanceof Error ? lastError.message : 'Upload failed.';
+      if (latestResponse && uploadedCount > 0) {
+        throw new PartialSlideUploadError(
+          `Uploaded ${uploadedCount} photo${uploadedCount === 1 ? '' : 's'}, but ${failedFiles.length} failed (${failedFiles.join(', ')}): ${reason}`,
+          latestResponse.slides,
+          uploadedCount,
+          failedFiles.length,
+          failedFiles,
+        );
+      }
+      throw lastError instanceof Error ? lastError : new Error(reason);
+    }
+
+    return latestResponse ?? { slides: [] };
   },
 
   /** Atomically reorder slides and update captions, date labels, focal points, and motion presets. */

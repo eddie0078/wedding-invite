@@ -32,7 +32,13 @@ import type {
   Slide,
   UpdateInvitationInput,
 } from '@wedding/shared';
-import { api } from '../../lib/api';
+import { api, PartialSlideUploadError } from '../../lib/api';
+
+const IMAGE_EXTENSION_RE = /\.(jpe?g|png|webp|heic|heif|gif|avif)$/i;
+
+function isSupportedImageFile(file: File): boolean {
+  return file.type.startsWith('image/') || IMAGE_EXTENSION_RE.test(file.name);
+}
 
 interface StepPhotoReelProps {
   invitation: ManageInvitation;
@@ -264,9 +270,9 @@ export default function StepPhotoReel({
   );
 
   const handleFiles = async (fileList: FileList | File[]) => {
-    const files = Array.from(fileList).filter((f) => f.type.startsWith('image/'));
+    const files = Array.from(fileList).filter(isSupportedImageFile);
     if (files.length === 0) {
-      setUploadError('Please choose JPG, PNG, or WebP image files.');
+      setUploadError('Please choose JPG, PNG, WebP, HEIC, GIF, or AVIF image files.');
       return;
     }
 
@@ -276,6 +282,9 @@ export default function StepPhotoReel({
       const res = await api.uploadSlides(invitation.slug, editToken, files);
       onSlidesChange(res.slides, false);
     } catch (err) {
+      if (err instanceof PartialSlideUploadError && err.slides.length > 0) {
+        onSlidesChange(err.slides, false);
+      }
       setUploadError(err instanceof Error ? err.message : 'Failed to upload photos.');
     } finally {
       setUploading(false);
@@ -362,7 +371,7 @@ export default function StepPhotoReel({
           ref={fileInputRef}
           type="file"
           multiple
-          accept="image/jpeg,image/png,image/webp,image/heic"
+          accept="image/jpeg,image/png,image/webp,image/heic,image/heif,image/gif,image/avif,.jpg,.jpeg,.png,.webp,.heic,.heif,.gif,.avif"
           onChange={(e) => {
             if (e.target.files?.length) {
               void handleFiles(e.target.files);

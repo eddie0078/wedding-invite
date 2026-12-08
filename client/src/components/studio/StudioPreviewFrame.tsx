@@ -17,12 +17,14 @@ export interface StudioPreviewFrameProps {
   invitation: PublicInvitation;
   aspect: 'mobile' | 'desktop';
   onAspectChange: (a: 'mobile' | 'desktop') => void;
+  onFlushBeforeOpen?: () => Promise<void> | void;
 }
 
 export default function StudioPreviewFrame({
   invitation,
   aspect,
   onAspectChange,
+  onFlushBeforeOpen,
 }: StudioPreviewFrameProps) {
   const [resetCount, setResetCount] = useState(0);
   const theme = getTheme(invitation.themeId);
@@ -98,6 +100,18 @@ export default function StudioPreviewFrame({
             href={previewUrl}
             target="_blank"
             rel="noopener noreferrer"
+            onClick={async (e) => {
+              if (!onFlushBeforeOpen) return;
+              e.preventDefault();
+              const win = window.open('', '_blank');
+              await onFlushBeforeOpen();
+              if (win) {
+                win.opener = null;
+                win.location.href = previewUrl;
+              } else {
+                window.open(previewUrl, '_blank', 'noopener,noreferrer');
+              }
+            }}
             className="inline-flex items-center gap-1.5 rounded-full border border-[#C5A059]/45 bg-white px-3 py-1.5 text-xs font-medium text-[#2C2420] hover:border-[#C5A059] hover:bg-[#FAF7F2] transition-colors"
           >
             <span>Open Full Movie</span>

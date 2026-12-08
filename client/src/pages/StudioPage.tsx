@@ -195,11 +195,48 @@ export default function StudioPage() {
     void fetchManageInvitation(paramSlug, editToken);
   }, [isCreateRoute, paramSlug, editToken, invitation, fetchManageInvitation]);
 
-  // Cleanup timers on unmount
+  // Flush pending edits on unmount so navigating away never drops debounced changes
   useEffect(() => {
     return () => {
-      if (patchTimerRef.current) window.clearTimeout(patchTimerRef.current);
-      if (slideTimerRef.current) window.clearTimeout(slideTimerRef.current);
+      if (patchTimerRef.current) {
+        window.clearTimeout(patchTimerRef.current);
+        patchTimerRef.current = null;
+      }
+      if (slideTimerRef.current) {
+        window.clearTimeout(slideTimerRef.current);
+        slideTimerRef.current = null;
+      }
+      if (Object.keys(pendingPatchRef.current).length > 0) {
+        const currentSlug = activeSlugRef.current;
+        const currentToken = activeTokenRef.current;
+        if (currentSlug && currentToken) {
+          const payload = pendingPatchRef.current;
+          pendingPatchRef.current = {};
+          void api.updateInvitation(currentSlug, currentToken, payload).catch(() => {});
+        }
+      }
+      if (latestSlidesRef.current && latestSlidesRef.current.length > 0) {
+        const currentSlug = activeSlugRef.current;
+        const currentToken = activeTokenRef.current;
+        if (currentSlug && currentToken) {
+          const slidesToPersist = latestSlidesRef.current;
+          latestSlidesRef.current = null;
+          void api
+            .reorderSlides(currentSlug, currentToken, {
+              slides: slidesToPersist.map((s, idx) => ({
+                id: s.id,
+                sortOrder: idx,
+                focalX: s.focalX,
+                focalY: s.focalY,
+                caption: s.caption,
+                dateLabel: s.dateLabel,
+                motionPreset: s.motionPreset,
+                durationMs: s.durationMs,
+              })),
+            })
+            .catch(() => {});
+        }
+      }
     };
   }, []);
 
@@ -306,6 +343,10 @@ export default function StudioPage() {
       setSaveError(err instanceof Error ? err.message : 'Failed to save slide order.');
     }
   }, []);
+
+  const flushAll = useCallback(async () => {
+    await Promise.all([flushPatch(), flushSlides()]);
+  }, [flushPatch, flushSlides]);
 
   const handleSlidesChange = useCallback(
     (slides: Slide[], persistReorder = false) => {
@@ -705,6 +746,18 @@ export default function StudioPage() {
                 href={`/invite/${encodeURIComponent(invitation.slug)}`}
                 target="_blank"
                 rel="noopener noreferrer"
+                onClick={async (e) => {
+                  e.preventDefault();
+                  const url = `/invite/${encodeURIComponent(invitation.slug)}`;
+                  const win = window.open('', '_blank');
+                  await flushAll();
+                  if (win) {
+                    win.opener = null;
+                    win.location.href = url;
+                  } else {
+                    window.open(url, '_blank', 'noopener,noreferrer');
+                  }
+                }}
                 className="inline-flex items-center gap-2 rounded-full bg-[#C5A059] px-6 py-2.5 text-xs font-medium text-white hover:bg-[#b58f48] transition-colors"
               >
                 <span>Watch Live Invitation</span>
@@ -721,6 +774,7 @@ export default function StudioPage() {
               invitation={invitation}
               aspect={previewAspect}
               onAspectChange={setPreviewAspect}
+              onFlushBeforeOpen={flushAll}
             />
           </div>
         </aside>
@@ -768,6 +822,7 @@ export default function StudioPage() {
               invitation={invitation}
               aspect={previewAspect}
               onAspectChange={setPreviewAspect}
+              onFlushBeforeOpen={flushAll}
             />
           </div>
         </div>

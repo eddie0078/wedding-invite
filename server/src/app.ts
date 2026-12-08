@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import express, { type Express, type NextFunction, type Request, type Response } from 'express';
 import cors from 'cors';
 import multer from 'multer';
@@ -21,10 +22,38 @@ import {
   type MediaAdapter,
 } from './storage/index.js';
 
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+function resolveIndexHtmlPath(explicitClientDistDir?: string): {
+  clientDistDir: string;
+  indexHtmlPath: string;
+} | null {
+  const candidates = explicitClientDistDir
+    ? [path.join(explicitClientDistDir, 'index.html')]
+    : [
+        path.join(DEFAULT_CLIENT_DIST_DIR, 'index.html'),
+        path.resolve(process.cwd(), 'client', 'dist', 'index.html'),
+        path.resolve(__dirname, '../../client/dist/index.html'),
+      ];
+
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return {
+        clientDistDir: path.dirname(candidate),
+        indexHtmlPath: candidate,
+      };
+    }
+  }
+
+  return null;
+}
+
 export interface CreateAppOptions {
   dbPath?: string;
   uploadsDir?: string;
   clientDistDir?: string;
+  serveStatic?: boolean;
   seedDemo?: boolean;
   publicBaseUrl?: string;
   rateLimitEnabled?: boolean;
@@ -137,10 +166,11 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   app.use('/media', createMediaStaticRouter(uploadsDir));
 
   // Production static serving + dynamic OG meta injection for /invite/:slug
-  const clientDistDir = options.clientDistDir ?? DEFAULT_CLIENT_DIST_DIR;
-  const indexHtmlPath = path.join(clientDistDir, 'index.html');
+  const resolvedClient = resolveIndexHtmlPath(options.clientDistDir);
 
-  if (fs.existsSync(indexHtmlPath)) {
+  if (resolvedClient) {
+    const { clientDistDir, indexHtmlPath } = resolvedClient;
+
     app.get('/invite/:slug', async (req, res) => {
       const slug = String(req.params.slug ?? '').trim().toLowerCase();
       const invitation = await getPublicInvitationBySlug(db, slug);
@@ -151,22 +181,24 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
       res.send(rendered);
     });
 
-    app.use(express.static(clientDistDir));
+    if (options.serveStatic !== false) {
+      app.use(express.static(clientDistDir));
 
-    // SPA fallback for client routes
-    app.use((req, res, next) => {
-      if (
-        req.method === 'GET' &&
-        !req.path.startsWith('/api/') &&
-        req.path !== '/api' &&
-        !req.path.startsWith('/media/') &&
-        req.path !== '/media'
-      ) {
-        res.sendFile(indexHtmlPath);
-        return;
-      }
-      next();
-    });
+      // SPA fallback for client routes
+      app.use((req, res, next) => {
+        if (
+          req.method === 'GET' &&
+          !req.path.startsWith('/api/') &&
+          req.path !== '/api' &&
+          !req.path.startsWith('/media/') &&
+          req.path !== '/media'
+        ) {
+          res.sendFile(indexHtmlPath);
+          return;
+        }
+        next();
+      });
+    }
   }
 
   // Centralized JSON error handler

@@ -6,12 +6,13 @@
   "functions": {
     "api/index.ts": {
       "maxDuration": 30,
-      "includeFiles": "server/assets/demo/**"
+      "includeFiles": "{server/assets/demo/**,client/dist/index.html}"
     }
   },
   "rewrites": [
     { "source": "/api/(.*)", "destination": "/api/index" },
     { "source": "/media/(.*)", "destination": "/api/index" },
+    { "source": "/invite/:slug", "destination": "/api/index" },
     { "source": "/(.*)", "destination": "/index.html" }
   ]
 }
