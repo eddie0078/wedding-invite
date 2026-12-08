@@ -49,3 +49,37 @@ export function resolvePublicBaseUrl(
   const host = req?.get('host') || 'localhost:3001';
   return `${protocol}://${host}`.replace(/\/+$/, '');
 }
+
+export interface PaystackConfig {
+  secretKey: string;
+  planCode: string;
+  currency: string;
+  amountMinor: number;
+  displayPrice: string;
+  billingEnabled: boolean;
+  hasPaystackKey: boolean;
+}
+
+export function getPaystackConfig(): PaystackConfig {
+  const secretKey = (process.env.PAYSTACK_SECRET_KEY ?? '').trim();
+  const planCode = (process.env.PAYSTACK_PLAN_CODE ?? '').trim();
+  const currency = (process.env.PAYSTACK_CURRENCY ?? 'GHS').trim() || 'GHS';
+  const rawAmount = Number(process.env.PAYSTACK_AMOUNT_MINOR);
+  const amountMinor = Number.isFinite(rawAmount) && rawAmount > 0 ? Math.round(rawAmount) : 30000;
+  const displayPrice =
+    (process.env.PAYSTACK_DISPLAY_PRICE ?? 'GHS 300 / mo ($20)').trim() || 'GHS 300 / mo ($20)';
+  const hasPaystackKey = secretKey.length > 0;
+  const billingEnforced = (process.env.BILLING_ENFORCED ?? '').trim().toLowerCase() === 'true';
+  const billingEnabled = hasPaystackKey || billingEnforced;
+
+  return {
+    secretKey,
+    planCode,
+    currency,
+    amountMinor,
+    displayPrice,
+    billingEnabled,
+    hasPaystackKey,
+  };
+}
+

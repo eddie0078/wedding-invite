@@ -1,5 +1,5 @@
-import { Check, Film, Palette, Sparkles, SunMedium } from 'lucide-react';
-import { THEME_LIST } from '@wedding/shared';
+import { Check, Crown, Film, Palette, Sparkles, SunMedium } from 'lucide-react';
+import { PRO_GATING, THEME_LIST } from '@wedding/shared';
 import type {
   ManageInvitation,
   ThemeConfig,
@@ -9,6 +9,8 @@ import type {
 
 interface StepThemeMotionProps {
   invitation: ManageInvitation;
+  isPro: boolean;
+  onRequireUpgrade: (reason: string) => void;
   onPatch: (patch: UpdateInvitationInput) => void;
 }
 
@@ -34,8 +36,18 @@ const TRANSITION_OPTIONS: {
   },
 ];
 
-export default function StepThemeMotion({ invitation, onPatch }: StepThemeMotionProps) {
+export default function StepThemeMotion({
+  invitation,
+  isPro,
+  onRequireUpgrade,
+  onPatch,
+}: StepThemeMotionProps) {
   const handleSelectTheme = (theme: ThemeConfig) => {
+    const isProTheme = PRO_GATING.PRO_THEME_IDS.includes(theme.id);
+    if (isProTheme && !isPro) {
+      onRequireUpgrade(`Upgrade to Pro to unlock the ${theme.name} theme`);
+      return;
+    }
     onPatch({
       themeId: theme.id,
       transitionStyle: theme.defaultTransition,
@@ -72,6 +84,7 @@ export default function StepThemeMotion({ invitation, onPatch }: StepThemeMotion
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           {THEME_LIST.map((theme) => {
             const active = invitation.themeId === theme.id;
+            const isProTheme = PRO_GATING.PRO_THEME_IDS.includes(theme.id);
             return (
               <button
                 key={theme.id}
@@ -117,15 +130,26 @@ export default function StepThemeMotion({ invitation, onPatch }: StepThemeMotion
                     )}
                   </div>
 
-                  {active && (
+                  {active ? (
                     <span className="absolute top-2 right-2 flex h-5 w-5 items-center justify-center rounded-full bg-[#C5A059] text-white shadow-xs">
                       <Check className="w-3 h-3" />
                     </span>
-                  )}
+                  ) : isProTheme && !isPro ? (
+                    <span className="absolute top-2 right-2 inline-flex items-center gap-1 rounded-full bg-[#2C2420]/85 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[#C5A059] backdrop-blur-xs">
+                      <Crown className="w-2.5 h-2.5" />
+                      Pro
+                    </span>
+                  ) : null}
                 </div>
 
                 <div className="flex items-center justify-between gap-2">
                   <h3 className="text-sm font-semibold text-[#2C2420]">{theme.name}</h3>
+                  {isProTheme && (
+                    <span className="inline-flex items-center gap-0.5 rounded-full border border-[#C5A059]/40 bg-[#FAF7F2] px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[#C5A059]">
+                      <Crown className="w-2.5 h-2.5" />
+                      Pro
+                    </span>
+                  )}
                 </div>
                 <p className="mt-1 text-xs text-[#6E625B] leading-relaxed">{theme.description}</p>
               </button>

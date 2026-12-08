@@ -1,4 +1,4 @@
-import type { InvitationRow, RsvpRow, SlideRow } from '../db.js';
+import type { InvitationRow, RsvpRow, SlideRow, SubscriptionRow } from '../db.js';
 
 export interface CreateInvitationRowInput {
   id: string;
@@ -108,6 +108,31 @@ export interface InsertRsvpRowInput {
   createdAt: string;
 }
 
+export interface UpsertSubscriptionInput {
+  id: string;
+  invitationId: string;
+  paystackCustomerCode?: string | null;
+  paystackSubscriptionCode?: string | null;
+  paystackPlanCode?: string | null;
+  customerEmail?: string | null;
+  lastReference?: string | null;
+  status: string;
+  currentPeriodEnd?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RecordPaymentEventInput {
+  reference: string;
+  invitationId: string;
+  amount: number;
+  currency: string;
+  channel?: string | null;
+  status: string;
+  rawJson: string;
+  createdAt: string;
+}
+
 export interface DbAdapter {
   readonly kind: 'sqlite' | 'postgres';
   init(): Promise<void>;
@@ -144,6 +169,11 @@ export interface DbAdapter {
   getRsvpsByInvitationId(invitationId: string): Promise<RsvpRow[]>;
   countRsvps(invitationId: string): Promise<number>;
   createRsvp(data: InsertRsvpRowInput): Promise<RsvpRow>;
+
+  getSubscriptionByInvitationId(invitationId: string): Promise<SubscriptionRow | undefined>;
+  getSubscriptionByCode(subscriptionCode: string): Promise<SubscriptionRow | undefined>;
+  upsertSubscription(data: UpsertSubscriptionInput): Promise<SubscriptionRow>;
+  recordPaymentEvent(data: RecordPaymentEventInput): Promise<void>;
 
   seedDemoData(
     invitation: CreateInvitationRowInput,

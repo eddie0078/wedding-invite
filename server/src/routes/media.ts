@@ -5,6 +5,7 @@ import multer from 'multer';
 import { nanoid } from 'nanoid';
 import {
   AUDIO_PRESETS,
+  PRO_GATING,
   type AudioMode,
   type AudioPresetsResponse,
   type UploadAudioResponse,
@@ -13,6 +14,7 @@ import {
 import { getSlidesForInvitation, type InvitationRow } from '../db.js';
 import { requireEditAuth } from '../middleware/auth.js';
 import { processImageBuffer } from '../services/imageProcessor.js';
+import { isProActive } from '../services/paystack.js';
 import type { DbAdapter, InsertSlideRowInput } from '../storage/dbAdapter.js';
 import type { MediaAdapter } from '../storage/mediaAdapter.js';
 
@@ -127,6 +129,16 @@ export function createMediaUploadRouter(
       }
 
       const existingCount = await db.countSlides(row.id);
+      const proActive = await isProActive(db, row);
+
+      if (!proActive && existingCount + files.length > PRO_GATING.FREE_MAX_SLIDES) {
+        res.status(402).json({
+          error:
+            'Free drafts support up to 3 photos. Upgrade to Pro ($20/month) for up to 20 photos.',
+          code: 'SUBSCRIPTION_REQUIRED',
+        });
+        return;
+      }
 
       if (existingCount + files.length > MAX_SLIDES_PER_INVITE) {
         res.status(400).json({
@@ -170,9 +182,25 @@ export function createMediaUploadRouter(
   );
 
   // Upload custom soundtrack file (multipart field: "audio")
-  router.post('/:slug/audio', uploadLimiter, auth, audioUpload.single('audio'), async (req, res) => {
-    const row = res.locals.invitationRow as InvitationRow;
-    const file = req.file;
+  router.post(
+    '/:slug/audio',
+    uploadLimiter,
+    auth,
+    async (_req, res, next) => {
+      const row = res.locals.invitationRow as InvitationRow;
+      if (!(await isProActive(db, row))) {
+        res.status(402).json({
+          error: 'Upgrade to Pro ($20/month) to upload custom wedding music.',
+          code: 'SUBSCRIPTION_REQUIRED',
+        });
+        return;
+      }
+      next();
+    },
+    audioUpload.single('audio'),
+    async (req, res) => {
+      const row = res.locals.invitationRow as InvitationRow;
+      const file = req.file;
 
     if (!file) {
       res.status(400).json({ error: 'No audio file uploaded (expected multipart field "audio")' });

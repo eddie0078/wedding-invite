@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  Crown,
   Loader2,
   Music,
   Pause,
@@ -22,6 +23,8 @@ import { ApiError, api } from '../../lib/api';
 interface StepSoundtrackProps {
   invitation: ManageInvitation;
   editToken: string;
+  isPro: boolean;
+  onRequireUpgrade: (reason: string) => void;
   onPatch: (patch: UpdateInvitationInput) => void;
   onAudioUploaded: (data: {
     audioMode: AudioMode;
@@ -41,6 +44,8 @@ function formatSeconds(sec: number): string {
 export default function StepSoundtrack({
   invitation,
   editToken,
+  isPro,
+  onRequireUpgrade,
   onPatch,
   onAudioUploaded,
 }: StepSoundtrackProps) {
@@ -160,6 +165,12 @@ export default function StepSoundtrack({
   };
 
   const handleAudioFile = async (file: File) => {
+    if (!isPro) {
+      onRequireUpgrade('Upgrade to Pro to upload your own MP3/WAV soundtrack');
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      return;
+    }
+
     setUploading(true);
     setError(null);
     stopPreview();
@@ -172,6 +183,11 @@ export default function StepSoundtrack({
         audioStartSec: res.audioStartSec,
       });
     } catch (err) {
+      if (err instanceof ApiError && (err.status === 402 || err.code === 'SUBSCRIPTION_REQUIRED')) {
+        onRequireUpgrade('Upgrade to Pro to upload your own MP3/WAV soundtrack');
+        return;
+      }
+
       const isPayloadTooLarge =
         (err instanceof ApiError && err.status === 413) ||
         (err instanceof Error && /413|payload too large|entity too large/i.test(err.message));
@@ -264,6 +280,12 @@ export default function StepSoundtrack({
             >
               <Icon className={`w-3.5 h-3.5 ${active ? 'text-[#C5A059]' : ''}`} />
               <span>{tab.label}</span>
+              {tab.id === 'custom' && !isPro && (
+                <span className="inline-flex items-center gap-0.5 rounded-full bg-[#C5A059]/15 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-[#C5A059]">
+                  <Crown className="w-2.5 h-2.5" />
+                  Pro
+                </span>
+              )}
             </button>
           );
         })}
@@ -373,7 +395,13 @@ export default function StepSoundtrack({
                 <button
                   type="button"
                   disabled={uploading}
-                  onClick={() => fileInputRef.current?.click()}
+                  onClick={() => {
+                    if (!isPro) {
+                      onRequireUpgrade('Upgrade to Pro to upload your own MP3/WAV soundtrack');
+                      return;
+                    }
+                    fileInputRef.current?.click();
+                  }}
                   className="rounded-full border border-[#2C2420]/15 bg-white px-3 py-1.5 text-xs font-medium text-[#2C2420] hover:border-[#C5A059] transition-colors cursor-pointer"
                 >
                   Replace
@@ -402,12 +430,20 @@ export default function StepSoundtrack({
                   <Music className="w-5 h-5" />
                 )}
               </div>
-              <h3
-                className="mt-3 text-xl font-medium text-[#2C2420]"
-                style={{ fontFamily: "'Cormorant Garamond', Georgia, serif" }}
-              >
-                {uploading ? 'Uploading Soundtrack...' : 'Upload Your Song'}
-              </h3>
+              <div className="mt-3 flex items-center justify-center gap-2">
+                <h3
+                  className="text-xl font-medium text-[#2C2420]"
+                  style={{ fontFamily: "'Cormorant Garamond', Georgia, serif" }}
+                >
+                  {uploading ? 'Uploading Soundtrack...' : 'Upload Your Song'}
+                </h3>
+                {!isPro && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-[#C5A059]/40 bg-white px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[#C5A059]">
+                    <Crown className="w-2.5 h-2.5" />
+                    Pro
+                  </span>
+                )}
+              </div>
               <p className="mt-1 text-xs text-[#6E625B]">
                 MP3, M4A, WAV, or OGG • Under 4 MB recommended on Vercel Hobby (max 12 MB
                 self-hosted) • Auto fade-in when guests open your seal
@@ -415,11 +451,17 @@ export default function StepSoundtrack({
               <button
                 type="button"
                 disabled={uploading}
-                onClick={() => fileInputRef.current?.click()}
+                onClick={() => {
+                  if (!isPro) {
+                    onRequireUpgrade('Upgrade to Pro to upload your own MP3/WAV soundtrack');
+                    return;
+                  }
+                  fileInputRef.current?.click();
+                }}
                 className="mt-4 inline-flex items-center gap-2 rounded-full bg-[#2C2420] px-5 py-2.5 text-xs font-medium text-[#FAF7F2] hover:bg-[#3f342f] disabled:opacity-50 transition-colors cursor-pointer"
               >
                 <Upload className="w-3.5 h-3.5 text-[#C5A059]" />
-                <span>Choose Audio File</span>
+                <span>{isPro ? 'Choose Audio File' : 'Unlock Custom Song Upload'}</span>
               </button>
             </div>
           )}

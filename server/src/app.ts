@@ -7,6 +7,7 @@ import multer from 'multer';
 import { DEFAULT_CLIENT_DIST_DIR, resolveDataPaths, resolvePublicBaseUrl } from './config.js';
 import { getPublicInvitationBySlug, seedDemoInvitation } from './db.js';
 import { createRateLimiter, parsePositiveIntEnv } from './middleware/rateLimit.js';
+import { createBillingRouter, createPaystackWebhookRouter } from './routes/billing.js';
 import { createInvitationsRouter } from './routes/invitations.js';
 import {
   createAudioPresetsRouter,
@@ -112,6 +113,14 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   });
 
   app.use(cors());
+
+  // Paystack webhooks require the raw request body for HMAC-SHA512 signature verification
+  app.use(
+    '/api/webhooks',
+    express.raw({ type: 'application/json', limit: '2mb' }),
+    createPaystackWebhookRouter(db),
+  );
+
   app.use(express.json({ limit: '2mb' }));
 
   const windowMs = parsePositiveIntEnv('RATE_LIMIT_WINDOW_MS', 15 * 60 * 1000);
@@ -161,6 +170,10 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
 
   app.use('/api/audio', createAudioPresetsRouter());
   app.use('/api/invitations', createInvitationsRouter(db, media, { createLimiter }));
+  app.use(
+    '/api/invitations',
+    createBillingRouter(db, { publicBaseUrl: options.publicBaseUrl }),
+  );
   app.use('/api/invitations', createMediaUploadRouter(db, media, { uploadLimiter }));
   app.use('/api/invitations', createRsvpsRouter(db, { rsvpLimiter }));
   app.use('/media', createMediaStaticRouter(uploadsDir));

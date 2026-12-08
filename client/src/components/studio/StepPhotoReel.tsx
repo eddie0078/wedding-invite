@@ -18,6 +18,7 @@ import {
 import { CSS } from '@dnd-kit/utilities';
 import {
   Crosshair,
+  Crown,
   Film,
   GripVertical,
   ImagePlus,
@@ -26,13 +27,14 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
+import { PRO_GATING } from '@wedding/shared';
 import type {
   ManageInvitation,
   MotionPreset,
   Slide,
   UpdateInvitationInput,
 } from '@wedding/shared';
-import { api, PartialSlideUploadError } from '../../lib/api';
+import { ApiError, api, PartialSlideUploadError } from '../../lib/api';
 
 const IMAGE_EXTENSION_RE = /\.(jpe?g|png|webp|heic|heif|gif|avif)$/i;
 
@@ -43,6 +45,8 @@ function isSupportedImageFile(file: File): boolean {
 interface StepPhotoReelProps {
   invitation: ManageInvitation;
   editToken: string;
+  isPro: boolean;
+  onRequireUpgrade: (reason: string) => void;
   onPatch: (patch: UpdateInvitationInput) => void;
   onSlidesChange: (slides: Slide[], persistReorder?: boolean) => void;
 }
@@ -255,6 +259,8 @@ function SortableSlideRow({
 export default function StepPhotoReel({
   invitation,
   editToken,
+  isPro,
+  onRequireUpgrade,
   onPatch,
   onSlidesChange,
 }: StepPhotoReelProps) {
@@ -263,6 +269,8 @@ export default function StepPhotoReel({
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+
+  const reachedFreeLimit = !isPro && invitation.slides.length >= PRO_GATING.FREE_MAX_SLIDES;
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
@@ -276,6 +284,16 @@ export default function StepPhotoReel({
       return;
     }
 
+    if (!isPro && invitation.slides.length + files.length > PRO_GATING.FREE_MAX_SLIDES) {
+      onRequireUpgrade(
+        `Free drafts include ${PRO_GATING.FREE_MAX_SLIDES} photos — Upgrade for up to ${PRO_GATING.PRO_MAX_SLIDES} photos`,
+      );
+      if (fileInputRef.current) {
+        fileInputRef.current.value = '';
+      }
+      return;
+    }
+
     setUploading(true);
     setUploadError(null);
     try {
@@ -285,7 +303,19 @@ export default function StepPhotoReel({
       if (err instanceof PartialSlideUploadError && err.slides.length > 0) {
         onSlidesChange(err.slides, false);
       }
-      setUploadError(err instanceof Error ? err.message : 'Failed to upload photos.');
+      const isPaywallError =
+        (err instanceof ApiError && (err.status === 402 || err.code === 'SUBSCRIPTION_REQUIRED')) ||
+        (err instanceof PartialSlideUploadError &&
+          err.lastError instanceof ApiError &&
+          (err.lastError.status === 402 || err.lastError.code === 'SUBSCRIPTION_REQUIRED'));
+
+      if (isPaywallError) {
+        onRequireUpgrade(
+          `Free drafts include ${PRO_GATING.FREE_MAX_SLIDES} photos — Upgrade for up to ${PRO_GATING.PRO_MAX_SLIDES} photos`,
+        );
+      } else {
+        setUploadError(err instanceof Error ? err.message : 'Failed to upload photos.');
+      }
     } finally {
       setUploading(false);
       if (fileInputRef.current) {
@@ -353,6 +383,30 @@ export default function StepPhotoReel({
         </p>
       </div>
 
+      {reachedFreeLimit && (
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-2xl border border-[#C5A059]/45 bg-[#FDF9F0] px-4 py-3">
+          <div className="flex items-center gap-2.5 text-xs text-[#2C2420]">
+            <Crown className="w-4 h-4 text-[#C5A059] shrink-0" />
+            <span>
+              Free drafts include {PRO_GATING.FREE_MAX_SLIDES} photos — Upgrade for up to{' '}
+              {PRO_GATING.PRO_MAX_SLIDES} photos
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() =>
+              onRequireUpgrade(
+                `Free drafts include ${PRO_GATING.FREE_MAX_SLIDES} photos — Upgrade for up to ${PRO_GATING.PRO_MAX_SLIDES} photos`,
+              )
+            }
+            className="inline-flex items-center justify-center gap-1.5 rounded-full bg-[#2C2420] px-4 py-1.5 text-xs font-medium text-[#FAF7F2] hover:bg-[#3f342f] transition-colors cursor-pointer shrink-0"
+          >
+            <Sparkles className="w-3 h-3 text-[#C5A059]" />
+            <span>Upgrade</span>
+          </button>
+        </div>
+      )}
+
       {/* Dropzone */}
       <div
         onDragOver={(e) => {
@@ -395,13 +449,22 @@ export default function StepPhotoReel({
           {uploading ? 'Optimizing & Developing Your Photos...' : 'Drop Pre-Wedding Photos Here'}
         </h3>
         <p className="mt-1 text-xs text-[#6E625B]">
-          JPG, PNG, or WebP • Up to 15 photos recommended • Auto-optimized for cinema playback
+          JPG, PNG, or WebP • Up to {isPro ? PRO_GATING.PRO_MAX_SLIDES : PRO_GATING.FREE_MAX_SLIDES}{' '}
+          photos {isPro ? 'recommended' : 'on Free Draft'} • Auto-optimized for cinema playback
         </p>
 
         <button
           type="button"
           disabled={uploading}
-          onClick={() => fileInputRef.current?.click()}
+          onClick={() => {
+            if (reachedFreeLimit) {
+              onRequireUpgrade(
+                `Free drafts include ${PRO_GATING.FREE_MAX_SLIDES} photos — Upgrade for up to ${PRO_GATING.PRO_MAX_SLIDES} photos`,
+              );
+              return;
+            }
+            fileInputRef.current?.click();
+          }}
           className="mt-4 inline-flex items-center gap-2 rounded-full bg-[#2C2420] px-5 py-2.5 text-xs font-medium tracking-wide text-[#FAF7F2] hover:bg-[#3f342f] disabled:opacity-50 transition-colors cursor-pointer"
         >
           <Upload className="w-3.5 h-3.5 text-[#C5A059]" />

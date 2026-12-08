@@ -19,11 +19,13 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { ManageInvitation, Rsvp, UpdateInvitationInput } from '@wedding/shared';
-import { api } from '../../lib/api';
+import { ApiError, api } from '../../lib/api';
 
 interface StepPublishShareProps {
   invitation: ManageInvitation;
   editToken: string;
+  isPro: boolean;
+  onRequireUpgrade: (reason: string) => void;
   onPatch: (patch: UpdateInvitationInput) => void;
   onSlugCommitted: (newSlug: string) => Promise<void>;
   onRefreshManage: () => Promise<void>;
@@ -40,6 +42,8 @@ function csvEscape(value: string | number): string {
 export default function StepPublishShare({
   invitation,
   editToken,
+  isPro,
+  onRequireUpgrade,
   onPatch,
   onSlugCommitted,
   onRefreshManage,
@@ -122,6 +126,10 @@ export default function StepPublishShare({
     try {
       await onSlugCommitted(normalized);
       setSlugStatus('idle');
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 402 || err.code === 'SUBSCRIPTION_REQUIRED')) {
+        onRequireUpgrade(err.message);
+      }
     } finally {
       setSavingSlug(false);
     }
@@ -171,9 +179,13 @@ export default function StepPublishShare({
     try {
       await onRefreshManage();
     } catch (err) {
-      setRefreshError(
-        err instanceof Error ? err.message : 'Unable to refresh RSVPs. Please try again.',
-      );
+      if (err instanceof ApiError && (err.status === 402 || err.code === 'SUBSCRIPTION_REQUIRED')) {
+        onRequireUpgrade(err.message);
+      } else {
+        setRefreshError(
+          err instanceof Error ? err.message : 'Unable to refresh RSVPs. Please try again.',
+        );
+      }
     } finally {
       setRefreshing(false);
     }
@@ -194,6 +206,10 @@ export default function StepPublishShare({
   }, [invitation.rsvps, searchQuery, filterStatus]);
 
   const handleExportCsv = () => {
+    if (!isPro) {
+      onRequireUpgrade('Upgrade to Pro to export your guest RSVP list to CSV');
+      return;
+    }
     const headers = [
       'Guest Name',
       'Email',
@@ -280,7 +296,13 @@ export default function StepPublishShare({
 
           <button
             type="button"
-            onClick={() => onPatch({ status: isPublished ? 'draft' : 'published' })}
+            onClick={() => {
+              if (!isPublished && !isPro) {
+                onRequireUpgrade('Upgrade to Pro to publish your live wedding invitation link');
+                return;
+              }
+              onPatch({ status: isPublished ? 'draft' : 'published' });
+            }}
             className={`inline-flex items-center justify-center gap-2 rounded-full px-5 py-2.5 text-xs font-medium transition-colors cursor-pointer shrink-0 ${
               isPublished
                 ? 'border border-[#2C2420]/20 bg-white text-[#2C2420] hover:bg-[#FAF7F2]'
@@ -507,7 +529,7 @@ export default function StepPublishShare({
             <button
               type="button"
               onClick={handleExportCsv}
-              disabled={invitation.rsvps.length === 0}
+              disabled={isPro && invitation.rsvps.length === 0}
               className="inline-flex items-center gap-1.5 rounded-full bg-[#2C2420] px-3.5 py-1.5 text-xs font-medium text-[#FAF7F2] hover:bg-[#3f342f] disabled:opacity-40 transition-colors cursor-pointer"
             >
               <Download className="w-3.5 h-3.5 text-[#C5A059]" />

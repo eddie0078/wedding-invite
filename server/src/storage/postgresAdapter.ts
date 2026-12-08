@@ -1,12 +1,14 @@
 import { Pool, type PoolConfig } from 'pg';
-import type { InvitationRow, RsvpRow, SlideRow } from '../db.js';
+import type { InvitationRow, RsvpRow, SlideRow, SubscriptionRow } from '../db.js';
 import type {
   CreateInvitationRowInput,
   DbAdapter,
   InsertRsvpRowInput,
   InsertSlideRowInput,
+  RecordPaymentEventInput,
   ReorderSlideRowInput,
   UpdateInvitationRowInput,
+  UpsertSubscriptionInput,
 } from './dbAdapter.js';
 
 const POSTGRES_SCHEMA = `
@@ -79,6 +81,37 @@ const POSTGRES_SCHEMA = `
 
   CREATE INDEX IF NOT EXISTS idx_rsvps_invitation_created
     ON rsvps(invitation_id, created_at DESC);
+
+  CREATE TABLE IF NOT EXISTS subscriptions (
+    id TEXT PRIMARY KEY,
+    invitation_id TEXT NOT NULL UNIQUE REFERENCES invitations(id) ON DELETE CASCADE,
+    paystack_customer_code TEXT,
+    paystack_subscription_code TEXT,
+    paystack_plan_code TEXT,
+    customer_email TEXT,
+    last_reference TEXT,
+    status TEXT NOT NULL DEFAULT 'free',
+    current_period_end TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_subscriptions_code
+    ON subscriptions(paystack_subscription_code);
+
+  CREATE TABLE IF NOT EXISTS payment_events (
+    reference TEXT PRIMARY KEY,
+    invitation_id TEXT NOT NULL REFERENCES invitations(id) ON DELETE CASCADE,
+    amount INTEGER NOT NULL,
+    currency TEXT NOT NULL,
+    channel TEXT,
+    status TEXT NOT NULL,
+    raw_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_payment_events_invitation
+    ON payment_events(invitation_id, created_at DESC);
 `;
 
 const ALLOWED_INVITATION_UPDATE_COLUMNS = new Set<string>([
@@ -506,6 +539,90 @@ export class PostgresDbAdapter implements DbAdapter {
       ],
     );
     return res.rows[0];
+  }
+
+  public async getSubscriptionByInvitationId(
+    invitationId: string,
+  ): Promise<SubscriptionRow | undefined> {
+    await this.ensureInit();
+    const res = await this.pool.query<SubscriptionRow>(
+      'SELECT * FROM subscriptions WHERE invitation_id = $1',
+      [invitationId],
+    );
+    return res.rows[0];
+  }
+
+  public async getSubscriptionByCode(
+    subscriptionCode: string,
+  ): Promise<SubscriptionRow | undefined> {
+    await this.ensureInit();
+    const res = await this.pool.query<SubscriptionRow>(
+      'SELECT * FROM subscriptions WHERE paystack_subscription_code = $1',
+      [subscriptionCode],
+    );
+    return res.rows[0];
+  }
+
+  public async upsertSubscription(data: UpsertSubscriptionInput): Promise<SubscriptionRow> {
+    await this.ensureInit();
+    const res = await this.pool.query<SubscriptionRow>(
+      `
+      INSERT INTO subscriptions (
+        id, invitation_id, paystack_customer_code, paystack_subscription_code,
+        paystack_plan_code, customer_email, last_reference, status,
+        current_period_end, created_at, updated_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+      ON CONFLICT (invitation_id) DO UPDATE SET
+        paystack_customer_code = COALESCE(EXCLUDED.paystack_customer_code, subscriptions.paystack_customer_code),
+        paystack_subscription_code = COALESCE(EXCLUDED.paystack_subscription_code, subscriptions.paystack_subscription_code),
+        paystack_plan_code = COALESCE(EXCLUDED.paystack_plan_code, subscriptions.paystack_plan_code),
+        customer_email = COALESCE(EXCLUDED.customer_email, subscriptions.customer_email),
+        last_reference = COALESCE(EXCLUDED.last_reference, subscriptions.last_reference),
+        status = EXCLUDED.status,
+        current_period_end = COALESCE(EXCLUDED.current_period_end, subscriptions.current_period_end),
+        updated_at = EXCLUDED.updated_at
+      RETURNING *
+      `,
+      [
+        data.id,
+        data.invitationId,
+        data.paystackCustomerCode ?? null,
+        data.paystackSubscriptionCode ?? null,
+        data.paystackPlanCode ?? null,
+        data.customerEmail ?? null,
+        data.lastReference ?? null,
+        data.status,
+        data.currentPeriodEnd ?? null,
+        data.createdAt,
+        data.updatedAt,
+      ],
+    );
+    return res.rows[0];
+  }
+
+  public async recordPaymentEvent(data: RecordPaymentEventInput): Promise<void> {
+    await this.ensureInit();
+    await this.pool.query(
+      `
+      INSERT INTO payment_events (
+        reference, invitation_id, amount, currency, channel, status, raw_json, created_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+      ON CONFLICT (reference) DO UPDATE SET
+        channel = COALESCE(EXCLUDED.channel, payment_events.channel),
+        status = EXCLUDED.status,
+        raw_json = EXCLUDED.raw_json
+      `,
+      [
+        data.reference,
+        data.invitationId,
+        data.amount,
+        data.currency,
+        data.channel ?? null,
+        data.status,
+        data.rawJson,
+        data.createdAt,
+      ],
+    );
   }
 
   public async seedDemoData(

@@ -92,6 +92,31 @@ export interface RsvpRow {
   created_at: string;
 }
 
+export interface SubscriptionRow {
+  id: string;
+  invitation_id: string;
+  paystack_customer_code: string | null;
+  paystack_subscription_code: string | null;
+  paystack_plan_code: string | null;
+  customer_email: string | null;
+  last_reference: string | null;
+  status: string;
+  current_period_end: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PaymentEventRow {
+  reference: string;
+  invitation_id: string;
+  amount: number;
+  currency: string;
+  channel: string | null;
+  status: string;
+  raw_json: string;
+  created_at: string;
+}
+
 export function mapSlideRow(row: SlideRow): Slide {
   return {
     id: row.id,

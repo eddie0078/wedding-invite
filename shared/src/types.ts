@@ -197,3 +197,42 @@ export interface ApiErrorResponse {
   error: string;
   details?: unknown;
 }
+
+export type SubscriptionPlanStatus =
+  | 'free'
+  | 'active'
+  | 'past_due'
+  | 'canceled'
+  | 'expired';
+
+export interface BillingStatusResponse {
+  isPro: boolean;
+  billingEnabled: boolean;
+  status: SubscriptionPlanStatus;
+  planName: string;
+  priceUsd: number;
+  currency: string;
+  displayPrice: string;
+  currentPeriodEnd: string | null;
+  customerEmail: string | null;
+  manageUrl: string | null;
+}
+
+export interface CreateCheckoutResponse {
+  authorizationUrl: string;
+  reference: string;
+  accessCode?: string;
+}
+
+export interface VerifyPaymentResponse {
+  verified: boolean;
+  billing: BillingStatusResponse;
+}
+
+export const PRO_GATING = {
+  FREE_MAX_SLIDES: 3,
+  PRO_MAX_SLIDES: 20,
+  FREE_THEME_IDS: ['ivory-gold', 'botanical-garden'] as ThemeId[],
+  PRO_THEME_IDS: ['midnight-cinema', 'super8-nostalgia'] as ThemeId[],
+} as const;
+

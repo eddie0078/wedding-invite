@@ -1,5 +1,8 @@
 import type {
   AudioPresetsResponse,
+  BillingStatusResponse,
+  CreateCheckoutInput,
+  CreateCheckoutResponse,
   CreateInvitationInput,
   CreateInvitationResponse,
   ManageInvitation,
@@ -11,16 +14,19 @@ import type {
   UpdateInvitationInput,
   UploadAudioResponse,
   UploadSlidesResponse,
+  VerifyPaymentResponse,
 } from '@wedding/shared';
 
 export class ApiError extends Error {
   status: number;
+  code?: string;
   details?: unknown;
 
-  constructor(message: string, status: number, details?: unknown) {
+  constructor(message: string, status: number, details?: unknown, code?: string) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
+    this.code = code;
     this.details = details;
   }
 }
@@ -30,6 +36,7 @@ export class PartialSlideUploadError extends Error {
   uploadedCount: number;
   failedCount: number;
   failedFiles: string[];
+  lastError?: unknown;
 
   constructor(
     message: string,
@@ -37,6 +44,7 @@ export class PartialSlideUploadError extends Error {
     uploadedCount: number,
     failedCount: number,
     failedFiles: string[],
+    lastError?: unknown,
   ) {
     super(message);
     this.name = 'PartialSlideUploadError';
@@ -44,6 +52,7 @@ export class PartialSlideUploadError extends Error {
     this.uploadedCount = uploadedCount;
     this.failedCount = failedCount;
     this.failedFiles = failedFiles;
+    this.lastError = lastError;
   }
 }
 
@@ -60,7 +69,11 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
         : null) ?? `Request failed (${res.status})`;
     const details =
       typeof data === 'object' && data !== null && 'details' in data ? data.details : undefined;
-    throw new ApiError(message, res.status, details);
+    const code =
+      typeof data === 'object' && data !== null && 'code' in data && typeof data.code === 'string'
+        ? data.code
+        : undefined;
+    throw new ApiError(message, res.status, details, code);
   }
 
   return data as T;
@@ -264,7 +277,14 @@ export const api = {
       } catch (err) {
         lastError = err;
         failedFiles.push(file.name);
-        if (err instanceof ApiError && (err.status === 401 || err.status === 403 || err.status === 404)) {
+        if (
+          err instanceof ApiError &&
+          (err.status === 401 ||
+            err.status === 402 ||
+            err.status === 403 ||
+            err.status === 404 ||
+            err.code === 'SUBSCRIPTION_REQUIRED')
+        ) {
           break;
         }
       }
@@ -279,6 +299,7 @@ export const api = {
           uploadedCount,
           failedFiles.length,
           failedFiles,
+          lastError,
         );
       }
       throw lastError instanceof Error ? lastError : new Error(reason);
@@ -364,5 +385,47 @@ export const api = {
   /** URL for downloading the .ics calendar invite. */
   getCalendarIcsUrl(slug: string): string {
     return `/api/invitations/${encodeURIComponent(slug)}/calendar.ics`;
+  },
+
+  /** Fetch current billing & Pro subscription status for an invitation. */
+  getBillingStatus(slug: string, editToken: string): Promise<BillingStatusResponse> {
+    return request<BillingStatusResponse>(
+      `/api/invitations/${encodeURIComponent(slug)}/billing`,
+      {
+        headers: authHeaders(editToken),
+      },
+    );
+  },
+
+  /** Initialize a Paystack Ghana checkout session ($20/mo subscription or 1-month pass). */
+  createBillingCheckout(
+    slug: string,
+    editToken: string,
+    input: CreateCheckoutInput,
+  ): Promise<CreateCheckoutResponse> {
+    return request<CreateCheckoutResponse>(
+      `/api/invitations/${encodeURIComponent(slug)}/billing/checkout`,
+      {
+        method: 'POST',
+        headers: authHeaders(editToken, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify(input),
+      },
+    );
+  },
+
+  /** Verify a Paystack transaction reference after redirect return. */
+  verifyBillingPayment(
+    slug: string,
+    editToken: string,
+    reference: string,
+  ): Promise<VerifyPaymentResponse> {
+    return request<VerifyPaymentResponse>(
+      `/api/invitations/${encodeURIComponent(slug)}/billing/verify`,
+      {
+        method: 'POST',
+        headers: authHeaders(editToken, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ reference }),
+      },
+    );
   },
 };

@@ -137,8 +137,15 @@ export const submitRsvpSchema = z.object({
   message: z.string().trim().max(600).optional().default(''),
 });
 
+export const createCheckoutSchema = z.object({
+  email: z.string().email(),
+  billingType: z.enum(['subscription', 'one_time']).default('subscription'),
+});
+
 export type CreateInvitationInput = z.infer<typeof createInvitationSchema>;
 export type UpdateInvitationInput = z.infer<typeof updateInvitationSchema>;
 export type SlideUpdateItemInput = z.infer<typeof slideUpdateItemSchema>;
 export type ReorderSlidesInput = z.infer<typeof reorderSlidesSchema>;
 export type SubmitRsvpInput = z.infer<typeof submitRsvpSchema>;
+export type CreateCheckoutInput = z.infer<typeof createCheckoutSchema>;
+

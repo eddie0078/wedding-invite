@@ -6,6 +6,7 @@ import {
   ArrowRight,
   Check,
   Cloud,
+  Crown,
   Eye,
   Heart,
   Image,
@@ -20,12 +21,14 @@ import {
 } from 'lucide-react';
 import type {
   AudioMode,
+  BillingStatusResponse,
   ManageInvitation,
   Slide,
   UpdateInvitationInput,
 } from '@wedding/shared';
 import { api, ApiError } from '../lib/api';
 import StudioPreviewFrame from '../components/studio/StudioPreviewFrame';
+import PaywallModal from '../components/studio/PaywallModal';
 import StepCoupleStory from '../components/studio/StepCoupleStory';
 import StepEventsVenue from '../components/studio/StepEventsVenue';
 import StepPhotoReel from '../components/studio/StepPhotoReel';
@@ -77,7 +80,14 @@ export default function StudioPage() {
   const [saveState, setSaveState] = useState<SaveState>('saved');
   const [saveError, setSaveError] = useState<string | null>(null);
 
+  const [billing, setBilling] = useState<BillingStatusResponse | null>(null);
+  const [paywallOpen, setPaywallOpen] = useState(false);
+  const [paywallReason, setPaywallReason] = useState<string | null>(null);
+  const [proUnlockedBanner, setProUnlockedBanner] = useState(false);
+  const [billingVerifyError, setBillingVerifyError] = useState<string | null>(null);
+
   const creatingRef = useRef(false);
+  const verifiedRefRef = useRef<string | null>(null);
   const pendingPatchRef = useRef<UpdateInvitationInput>({});
   const patchTimerRef = useRef<number | null>(null);
   const slideTimerRef = useRef<number | null>(null);
@@ -87,6 +97,13 @@ export default function StudioPage() {
 
   activeSlugRef.current = invitation?.slug ?? paramSlug ?? '';
   activeTokenRef.current = editToken;
+
+  const isPro = !billing?.billingEnabled || billing.isPro;
+
+  const openPaywall = useCallback((reason?: string) => {
+    setPaywallReason(reason ?? null);
+    setPaywallOpen(true);
+  }, []);
 
   // Initialize fresh draft on /create
   useEffect(() => {
@@ -140,6 +157,10 @@ export default function StudioPage() {
           updatedAt: new Date().toISOString(),
         });
         setInvitation(res.invitation);
+        void api
+          .getBillingStatus(res.slug, res.editToken)
+          .then((b) => setBilling(b))
+          .catch(() => {});
         setLoading(false);
         navigate(
           `/studio/${encodeURIComponent(res.slug)}?token=${encodeURIComponent(res.editToken)}`,
@@ -153,7 +174,7 @@ export default function StudioPage() {
       });
   }, [isCreateRoute, navigate]);
 
-  // Load existing invitation on /studio/:slug
+  // Load existing invitation and billing status on /studio/:slug
   const fetchManageInvitation = useCallback(async (slugToLoad: string, tokenToUse: string) => {
     if (!tokenToUse) {
       setAuthRequired(true);
@@ -166,8 +187,14 @@ export default function StudioPage() {
     setAuthRequired(false);
 
     try {
-      const data = await api.getManageInvitation(slugToLoad, tokenToUse);
+      const [data, billingData] = await Promise.all([
+        api.getManageInvitation(slugToLoad, tokenToUse),
+        api.getBillingStatus(slugToLoad, tokenToUse).catch(() => null),
+      ]);
       setInvitation(data);
+      if (billingData) {
+        setBilling(billingData);
+      }
       saveRecentStudio({
         slug: data.slug,
         editToken: tokenToUse,
@@ -194,6 +221,40 @@ export default function StudioPage() {
     }
     void fetchManageInvitation(paramSlug, editToken);
   }, [isCreateRoute, paramSlug, editToken, invitation, fetchManageInvitation]);
+
+  // Verify Paystack payment on redirect return (?reference=... or ?trxref=...)
+  useEffect(() => {
+    const paymentRef =
+      searchParams.get('reference')?.trim() || searchParams.get('trxref')?.trim() || '';
+    const currentSlug = invitation?.slug ?? paramSlug ?? '';
+    if (!paymentRef || !currentSlug || !editToken) return;
+    if (verifiedRefRef.current === paymentRef) return;
+    verifiedRefRef.current = paymentRef;
+
+    setBillingVerifyError(null);
+    api
+      .verifyBillingPayment(currentSlug, editToken, paymentRef)
+      .then((res) => {
+        setBilling(res.billing);
+        if (res.verified || res.billing.isPro) {
+          setProUnlockedBanner(true);
+          setPaywallOpen(false);
+        }
+      })
+      .catch((err) => {
+        setBillingVerifyError(
+          err instanceof Error
+            ? err.message
+            : 'We could not verify your payment yet. Please refresh in a moment.',
+        );
+      })
+      .finally(() => {
+        const nextParams = new URLSearchParams(searchParams);
+        nextParams.delete('reference');
+        nextParams.delete('trxref');
+        setSearchParams(nextParams, { replace: true });
+      });
+  }, [searchParams, setSearchParams, invitation?.slug, paramSlug, editToken]);
 
   // Flush pending edits on unmount so navigating away never drops debounced changes
   useEffect(() => {
@@ -278,11 +339,16 @@ export default function StudioPage() {
       });
       setSaveState(Object.keys(pendingPatchRef.current).length > 0 ? 'dirty' : 'saved');
     } catch (err) {
+      if (err instanceof ApiError && (err.status === 402 || err.code === 'SUBSCRIPTION_REQUIRED')) {
+        setSaveState('saved');
+        openPaywall(err.message);
+        return;
+      }
       pendingPatchRef.current = { ...payload, ...pendingPatchRef.current };
       setSaveState('error');
       setSaveError(err instanceof Error ? err.message : 'Failed to save changes.');
     }
-  }, []);
+  }, [openPaywall]);
 
   const handlePatch = useCallback(
     (patch: UpdateInvitationInput) => {
@@ -336,13 +402,18 @@ export default function StudioPage() {
           : 'saved',
       );
     } catch (err) {
+      if (err instanceof ApiError && (err.status === 402 || err.code === 'SUBSCRIPTION_REQUIRED')) {
+        setSaveState('saved');
+        openPaywall(err.message);
+        return;
+      }
       if (!latestSlidesRef.current) {
         latestSlidesRef.current = slidesToPersist;
       }
       setSaveState('error');
       setSaveError(err instanceof Error ? err.message : 'Failed to save slide order.');
     }
-  }, []);
+  }, [openPaywall]);
 
   const flushAll = useCallback(async () => {
     await Promise.all([flushPatch(), flushSlides()]);
@@ -404,11 +475,16 @@ export default function StudioPage() {
           { replace: true },
         );
       } catch (err) {
+        if (err instanceof ApiError && (err.status === 402 || err.code === 'SUBSCRIPTION_REQUIRED')) {
+          setSaveState('saved');
+          openPaywall(err.message);
+          return;
+        }
         setSaveState('error');
         setSaveError(err instanceof Error ? err.message : 'Failed to update URL slug.');
       }
     },
-    [flushPatch, navigate],
+    [flushPatch, navigate, openPaywall],
   );
 
   const handleRefreshManage = useCallback(async () => {
@@ -590,6 +666,23 @@ export default function StudioPage() {
 
           {/* Save Status & Quick Actions */}
           <div className="flex items-center gap-2.5 shrink-0">
+            {billing?.billingEnabled && !billing.isPro && (
+              <button
+                type="button"
+                onClick={() => openPaywall('Unlock Your Wedding Movie')}
+                className="inline-flex items-center gap-1.5 rounded-full border border-[#C5A059]/60 bg-[#FDF9F0] px-3 py-1.5 text-xs font-medium text-[#2C2420] hover:bg-[#C5A059]/15 transition-colors cursor-pointer"
+              >
+                <Crown className="w-3.5 h-3.5 text-[#C5A059]" />
+                <span>Free Draft • Upgrade ($20/mo)</span>
+              </button>
+            )}
+            {billing?.billingEnabled && billing.isPro && (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800">
+                <Crown className="w-3.5 h-3.5 text-emerald-600" />
+                <span>Pro Active</span>
+              </span>
+            )}
+
             <button
               type="button"
               onClick={() => {
@@ -674,6 +767,48 @@ export default function StudioPage() {
       <div className="mx-auto w-full max-w-[1440px] flex-1 grid grid-cols-1 lg:grid-cols-12 gap-8 px-4 py-6 sm:px-6 lg:py-8">
         {/* Left Pane: 6-Step Guided Wizard */}
         <section className="lg:col-span-7 xl:col-span-7 pb-24 lg:pb-12">
+          {proUnlockedBanner && (
+            <div className="mb-5 flex items-center justify-between gap-3 rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-900 shadow-xs">
+              <div className="flex items-center gap-2.5">
+                <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-emerald-600 text-white">
+                  <Crown className="w-3.5 h-3.5" />
+                </span>
+                <div>
+                  <span className="font-semibold">Pro Unlocked!</span>{' '}
+                  <span>
+                    All 20 photo slots, custom music upload, all 4 cinematic themes, and publishing
+                    are now active.
+                  </span>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setProUnlockedBanner(false)}
+                aria-label="Dismiss Pro unlocked banner"
+                className="rounded-full p-1 text-emerald-700 hover:bg-emerald-100 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {billingVerifyError && (
+            <div className="mb-5 flex items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-800">
+              <div className="flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{billingVerifyError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setBillingVerifyError(null)}
+                aria-label="Dismiss payment verification notice"
+                className="rounded-full p-1 hover:bg-amber-100 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {saveError && (
             <div className="mb-5 flex items-center gap-2 rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-700">
               <AlertCircle className="w-4 h-4 shrink-0" />
@@ -691,6 +826,8 @@ export default function StudioPage() {
             <StepPhotoReel
               invitation={invitation}
               editToken={editToken}
+              isPro={isPro}
+              onRequireUpgrade={openPaywall}
               onPatch={handlePatch}
               onSlidesChange={handleSlidesChange}
             />
@@ -699,17 +836,26 @@ export default function StudioPage() {
             <StepSoundtrack
               invitation={invitation}
               editToken={editToken}
+              isPro={isPro}
+              onRequireUpgrade={openPaywall}
               onPatch={handlePatch}
               onAudioUploaded={handleAudioUploaded}
             />
           )}
           {activeStep === 4 && (
-            <StepThemeMotion invitation={invitation} onPatch={handlePatch} />
+            <StepThemeMotion
+              invitation={invitation}
+              isPro={isPro}
+              onRequireUpgrade={openPaywall}
+              onPatch={handlePatch}
+            />
           )}
           {activeStep === 5 && (
             <StepPublishShare
               invitation={invitation}
               editToken={editToken}
+              isPro={isPro}
+              onRequireUpgrade={openPaywall}
               onPatch={handlePatch}
               onSlugCommitted={handleSlugCommitted}
               onRefreshManage={handleRefreshManage}
@@ -827,6 +973,15 @@ export default function StudioPage() {
           </div>
         </div>
       )}
+
+      <PaywallModal
+        open={paywallOpen}
+        onClose={() => setPaywallOpen(false)}
+        slug={invitation.slug}
+        editToken={editToken}
+        billing={billing}
+        reason={paywallReason}
+      />
     </div>
   );
 }

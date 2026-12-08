@@ -3,6 +3,7 @@ import { nanoid } from 'nanoid';
 import {
   createInvitationSchema,
   getTheme,
+  PRO_GATING,
   reorderSlidesSchema,
   slugSchema,
   updateInvitationSchema,
@@ -19,6 +20,7 @@ import {
 } from '../db.js';
 import { generateEditToken, hashEditToken, requireEditAuth } from '../middleware/auth.js';
 import { generateIcs } from '../services/icsGenerator.js';
+import { buildBillingStatusResponse, isProActive } from '../services/paystack.js';
 import type { DbAdapter, UpdateInvitationRowInput } from '../storage/dbAdapter.js';
 import type { MediaAdapter } from '../storage/mediaAdapter.js';
 
@@ -215,7 +217,8 @@ export function createInvitationsRouter(
       res.status(404).json({ error: 'Invitation not found' });
       return;
     }
-    res.json(manage);
+    const billing = await buildBillingStatusResponse(db, row);
+    res.json({ ...manage, billing });
   });
 
   // Update invitation details, theme, audio settings, custom slug, publish state (auth)
@@ -231,6 +234,22 @@ export function createInvitationsRouter(
     }
 
     const input = parsed.data;
+
+    const wantsPublish = input.status === 'published';
+    const wantsProTheme =
+      input.themeId !== undefined &&
+      (PRO_GATING.PRO_THEME_IDS as readonly string[]).includes(input.themeId);
+
+    if (wantsPublish || wantsProTheme) {
+      const proActive = await isProActive(db, row);
+      if (!proActive) {
+        res.status(402).json({
+          error: 'Upgrade to Pro ($20/month) to unlock publishing and premium themes.',
+          code: 'SUBSCRIPTION_REQUIRED',
+        });
+        return;
+      }
+    }
 
     if (input.slug && input.slug !== row.slug) {
       if (RESERVED_SLUGS.has(input.slug)) {

@@ -1,12 +1,15 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import sharp from 'sharp';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type {
   AudioPresetsResponse,
+  BillingStatusResponse,
+  CreateCheckoutResponse,
   CreateInvitationResponse,
   ManageInvitation,
   PublicInvitation,
@@ -14,6 +17,7 @@ import type {
   SubmitRsvpResponse,
   UploadAudioResponse,
   UploadSlidesResponse,
+  VerifyPaymentResponse,
 } from '@wedding/shared';
 import { createApp, type AppInstance } from '../src/app.js';
 
@@ -486,6 +490,330 @@ describe('Wedding Invitation Backend API', () => {
       }
       await rlInstance.db.close();
       fs.rmSync(rlDir, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces Paystack Pro gating (402), verifies checkout/payments, and handles HMAC webhooks', async () => {
+    const prevSecret = process.env.PAYSTACK_SECRET_KEY;
+    const prevPlan = process.env.PAYSTACK_PLAN_CODE;
+    const prevEnforced = process.env.BILLING_ENFORCED;
+
+    const testSecret = 'sk_test_paystack_ghana_123456';
+    process.env.PAYSTACK_SECRET_KEY = testSecret;
+    process.env.PAYSTACK_PLAN_CODE = 'PLN_ghana_pro_20';
+    process.env.BILLING_ENFORCED = 'true';
+
+    const originalFetch = globalThis.fetch;
+
+    try {
+      // 1. Demo invitation is always Pro even when billing is enforced
+      const demoBillingRes = await originalFetch(`${baseUrl}/api/invitations/demo-elena-marcus/billing`, {
+        // Note: demo-elena-marcus has a random edit token, so test via a fresh draft + demo check via PATCH/manage
+      });
+      expect(demoBillingRes.status).toBe(401); // auth still required on /billing
+
+      // 2. Create a new draft invitation
+      const createRes = await originalFetch(`${baseUrl}/api/invitations`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          partner1Name: 'Kofi',
+          partner2Name: 'Ama',
+          slug: 'kofi-and-ama',
+        }),
+      });
+      expect(createRes.status).toBe(201);
+      const created = (await createRes.json()) as CreateInvitationResponse;
+      const { id: invId, slug, editToken } = created;
+
+      // 3. GET /manage works for drafts and includes billing status
+      const manageRes = await originalFetch(`${baseUrl}/api/invitations/${slug}/manage`, {
+        headers: { 'X-Edit-Token': editToken },
+      });
+      expect(manageRes.status).toBe(200);
+      const manageData = (await manageRes.json()) as ManageInvitation & {
+        billing: BillingStatusResponse;
+      };
+      expect(manageData.billing.isPro).toBe(false);
+      expect(manageData.billing.billingEnabled).toBe(true);
+      expect(manageData.billing.status).toBe('free');
+      expect(manageData.billing.currency).toBe('GHS');
+      expect(manageData.billing.priceUsd).toBe(20);
+
+      // 4. 402 Pro gating on publish & Pro themes
+      const pubBlock = await originalFetch(`${baseUrl}/api/invitations/${slug}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'X-Edit-Token': editToken },
+        body: JSON.stringify({ status: 'published' }),
+      });
+      expect(pubBlock.status).toBe(402);
+      const pubBlockJson = (await pubBlock.json()) as { code: string };
+      expect(pubBlockJson.code).toBe('SUBSCRIPTION_REQUIRED');
+
+      const themeBlock = await originalFetch(`${baseUrl}/api/invitations/${slug}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'X-Edit-Token': editToken },
+        body: JSON.stringify({ themeId: 'midnight-cinema' }),
+      });
+      expect(themeBlock.status).toBe(402);
+
+      // Free theme & draft edit still allowed
+      const freePatch = await originalFetch(`${baseUrl}/api/invitations/${slug}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'X-Edit-Token': editToken },
+        body: JSON.stringify({ themeId: 'botanical-garden', tagline: 'Accra Garden' }),
+      });
+      expect(freePatch.status).toBe(200);
+
+      // 5. 402 Pro gating on >3 slides & custom audio
+      const tinyImg = await sharp({
+        create: { width: 400, height: 300, channels: 3, background: { r: 180, g: 140, b: 100 } },
+      })
+        .jpeg()
+        .toBuffer();
+
+      const fourForm = new FormData();
+      for (let i = 0; i < 4; i++) {
+        fourForm.append('photos', new Blob([tinyImg], { type: 'image/jpeg' }), `p${i}.jpg`);
+      }
+      const fourRes = await originalFetch(`${baseUrl}/api/invitations/${slug}/slides`, {
+        method: 'POST',
+        headers: { 'X-Edit-Token': editToken },
+        body: fourForm,
+      });
+      expect(fourRes.status).toBe(402);
+
+      // Uploading 3 photos succeeds on free plan
+      const threeForm = new FormData();
+      for (let i = 0; i < 3; i++) {
+        threeForm.append('photos', new Blob([tinyImg], { type: 'image/jpeg' }), `p${i}.jpg`);
+      }
+      const threeRes = await originalFetch(`${baseUrl}/api/invitations/${slug}/slides`, {
+        method: 'POST',
+        headers: { 'X-Edit-Token': editToken },
+        body: threeForm,
+      });
+      expect(threeRes.status).toBe(201);
+
+      // 4th photo is blocked with 402
+      const oneMoreForm = new FormData();
+      oneMoreForm.append('photos', new Blob([tinyImg], { type: 'image/jpeg' }), 'p4.jpg');
+      const oneMoreRes = await originalFetch(`${baseUrl}/api/invitations/${slug}/slides`, {
+        method: 'POST',
+        headers: { 'X-Edit-Token': editToken },
+        body: oneMoreForm,
+      });
+      expect(oneMoreRes.status).toBe(402);
+
+      // Custom audio blocked with 402
+      const wavBuf = createMinimalWavBuffer(150);
+      const audioForm = new FormData();
+      audioForm.append('audio', new Blob([wavBuf], { type: 'audio/wav' }), 'song.wav');
+      const audioBlock = await originalFetch(`${baseUrl}/api/invitations/${slug}/audio`, {
+        method: 'POST',
+        headers: { 'X-Edit-Token': editToken },
+        body: audioForm,
+      });
+      expect(audioBlock.status).toBe(402);
+
+      // 6. Mock Paystack API for checkout + verify
+      let capturedInitBody: Record<string, unknown> | null = null;
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url === 'https://api.paystack.co/transaction/initialize') {
+          capturedInitBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          return new Response(
+            JSON.stringify({
+              status: true,
+              message: 'Authorization URL created',
+              data: {
+                authorization_url: 'https://checkout.paystack.com/test_auth_url',
+                access_code: 'acc_test_123',
+                reference: 'ref_kofi_ama_001',
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url === 'https://api.paystack.co/transaction/verify/ref_kofi_ama_001') {
+          return new Response(
+            JSON.stringify({
+              status: true,
+              message: 'Verification successful',
+              data: {
+                status: 'success',
+                reference: 'ref_kofi_ama_001',
+                amount: 30000,
+                currency: 'GHS',
+                channel: 'mobile_money',
+                customer: {
+                  email: 'kofi@example.com',
+                  customer_code: 'CUS_test_001',
+                },
+                plan: 'PLN_ghana_pro_20',
+                metadata: {
+                  invitationId: invId,
+                  slug,
+                  billingType: 'subscription',
+                },
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return originalFetch(input, init);
+      });
+      globalThis.fetch = fetchMock as typeof fetch;
+
+      const checkoutRes = await originalFetch(`${baseUrl}/api/invitations/${slug}/billing/checkout`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Edit-Token': editToken },
+        body: JSON.stringify({ email: 'kofi@example.com', billingType: 'subscription' }),
+      });
+      expect(checkoutRes.status).toBe(200);
+      const checkoutData = (await checkoutRes.json()) as CreateCheckoutResponse;
+      expect(checkoutData.authorizationUrl).toBe('https://checkout.paystack.com/test_auth_url');
+      expect(checkoutData.reference).toBe('ref_kofi_ama_001');
+      expect(capturedInitBody).toMatchObject({
+        email: 'kofi@example.com',
+        amount: 30000,
+        currency: 'GHS',
+        plan: 'PLN_ghana_pro_20',
+        metadata: { invitationId: invId, slug, billingType: 'subscription' },
+      });
+
+      const verifyRes = await originalFetch(`${baseUrl}/api/invitations/${slug}/billing/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Edit-Token': editToken },
+        body: JSON.stringify({ reference: 'ref_kofi_ama_001' }),
+      });
+      expect(verifyRes.status).toBe(200);
+      const verifyData = (await verifyRes.json()) as VerifyPaymentResponse;
+      expect(verifyData.verified).toBe(true);
+      expect(verifyData.billing.isPro).toBe(true);
+      expect(verifyData.billing.status).toBe('active');
+      expect(verifyData.billing.customerEmail).toBe('kofi@example.com');
+
+      // 7. After Pro activation, publishing, Pro themes, 4th photo, and custom audio all succeed
+      const publishOk = await originalFetch(`${baseUrl}/api/invitations/${slug}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'X-Edit-Token': editToken },
+        body: JSON.stringify({ status: 'published', themeId: 'midnight-cinema' }),
+      });
+      expect(publishOk.status).toBe(200);
+
+      const fourthPhotoForm = new FormData();
+      fourthPhotoForm.append('photos', new Blob([tinyImg], { type: 'image/jpeg' }), 'p4.jpg');
+      const fourthOk = await originalFetch(`${baseUrl}/api/invitations/${slug}/slides`, {
+        method: 'POST',
+        headers: { 'X-Edit-Token': editToken },
+        body: fourthPhotoForm,
+      });
+      expect(fourthOk.status).toBe(201);
+
+      const audioOkForm = new FormData();
+      audioOkForm.append('audio', new Blob([wavBuf], { type: 'audio/wav' }), 'song.wav');
+      const audioOk = await originalFetch(`${baseUrl}/api/invitations/${slug}/audio`, {
+        method: 'POST',
+        headers: { 'X-Edit-Token': editToken },
+        body: audioOkForm,
+      });
+      expect(audioOk.status).toBe(201);
+
+      // 8. Paystack Webhook HMAC verification & lifecycle events
+      const badSigRes = await originalFetch(`${baseUrl}/api/webhooks/paystack`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-paystack-signature': 'deadbeef',
+        },
+        body: JSON.stringify({ event: 'charge.success', data: {} }),
+      });
+      expect(badSigRes.status).toBe(401);
+
+      const signWebhook = (bodyStr: string) =>
+        crypto.createHmac('sha512', testSecret).update(bodyStr).digest('hex');
+
+      // Create subscription via webhook
+      const subCreateBody = JSON.stringify({
+        event: 'subscription.create',
+        data: {
+          subscription_code: 'SUB_kofi_001',
+          next_payment_date: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
+          customer: { email: 'kofi@example.com', customer_code: 'CUS_test_001' },
+          plan: { plan_code: 'PLN_ghana_pro_20' },
+          metadata: { invitationId: invId },
+        },
+      });
+      const subCreateRes = await originalFetch(`${baseUrl}/api/webhooks/paystack`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-paystack-signature': signWebhook(subCreateBody),
+        },
+        body: subCreateBody,
+      });
+      expect(subCreateRes.status).toBe(200);
+
+      // invoice.payment_failed -> past_due (gates Pro)
+      const failBody = JSON.stringify({
+        event: 'invoice.payment_failed',
+        data: {
+          subscription: { subscription_code: 'SUB_kofi_001' },
+          customer: { email: 'kofi@example.com', customer_code: 'CUS_test_001' },
+        },
+      });
+      const failRes = await originalFetch(`${baseUrl}/api/webhooks/paystack`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-paystack-signature': signWebhook(failBody),
+        },
+        body: failBody,
+      });
+      expect(failRes.status).toBe(200);
+
+      const pastDueBillingRes = await originalFetch(`${baseUrl}/api/invitations/${slug}/billing`, {
+        headers: { 'X-Edit-Token': editToken },
+      });
+      const pastDueBilling = (await pastDueBillingRes.json()) as BillingStatusResponse;
+      expect(pastDueBilling.status).toBe('past_due');
+      expect(pastDueBilling.isPro).toBe(false);
+
+      // subscription.disable -> canceled
+      const disableBody = JSON.stringify({
+        event: 'subscription.disable',
+        data: {
+          subscription_code: 'SUB_kofi_001',
+          customer: { email: 'kofi@example.com', customer_code: 'CUS_test_001' },
+        },
+      });
+      const disableRes = await originalFetch(`${baseUrl}/api/webhooks/paystack`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-paystack-signature': signWebhook(disableBody),
+        },
+        body: disableBody,
+      });
+      expect(disableRes.status).toBe(200);
+
+      const canceledBillingRes = await originalFetch(`${baseUrl}/api/invitations/${slug}/billing`, {
+        headers: { 'X-Edit-Token': editToken },
+      });
+      const canceledBilling = (await canceledBillingRes.json()) as BillingStatusResponse;
+      expect(canceledBilling.status).toBe('canceled');
+      expect(canceledBilling.isPro).toBe(false);
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (prevSecret === undefined) delete process.env.PAYSTACK_SECRET_KEY;
+      else process.env.PAYSTACK_SECRET_KEY = prevSecret;
+
+      if (prevPlan === undefined) delete process.env.PAYSTACK_PLAN_CODE;
+      else process.env.PAYSTACK_PLAN_CODE = prevPlan;
+
+      if (prevEnforced === undefined) delete process.env.BILLING_ENFORCED;
+      else process.env.BILLING_ENFORCED = prevEnforced;
     }
   });
 });
